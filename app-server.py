@@ -26,13 +26,18 @@ def accept_wrapper(sock, fl_state):
     message = libserver.Message(sel, conn, addr, fl_state)
     sel.register(conn, selectors.EVENT_READ, data=message)
 
-def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None, seed: int=0, rounds_per_week: int=10):
+def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None, seed: int=0,
+                        rounds_per_week: int=10, distance_fn: Optional[str]=None,
+                        n_bootstrap: int=50, legacy_stability: bool=False):
+    # Parametros comuns as duas estrategias baseadas em clustering do espaco latente.
+    clustering_kwargs = dict(min_cluster_size=cluster_size, n_bootstrap=n_bootstrap,
+                             distance_fn=distance_fn, legacy_stability=legacy_stability, seed=seed)
     if strategy == "random":
         return RandomSelection(seed=seed)
     elif strategy == "fixed-representativeness" and cluster_size is not None:
-        return TimeVAE(min_cluster_size=cluster_size)
+        return TimeVAE(**clustering_kwargs)
     elif strategy == "weekly-representativeness" and cluster_size is not None:
-        return TimeVAEWeeklyRepresentativeSelection(min_cluster_size=cluster_size, rounds_per_week=rounds_per_week)
+        return TimeVAEWeeklyRepresentativeSelection(rounds_per_week=rounds_per_week, **clustering_kwargs)
     else:
         raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'fixed-representativeness', 'weekly-representativeness']")
 
@@ -47,6 +52,20 @@ def main():
                         help="Rodadas por 'semana' na estratégia weekly-representativeness: a cada "
                              "esse número de rodadas o servidor re-clusteriza usando a assinatura "
                              "latente da nova janela. Ignorado pelas demais estratégias.")
+    parser.add_argument('--distance_fn', type=str, default=None,
+                        help="Fixa UMA metrica de distancia para o clustering (euclidean, "
+                             "euclidean-squared, manhattan, cosine, hassanat, minkowski, chebyshev, "
+                             "canberra) em vez de varrer as 8 e escolher a de menor custo de "
+                             "deslocamento de centroides. Pula o sweep; so vale para as "
+                             "estrategias *-representativeness.")
+    parser.add_argument('--n_bootstrap', type=int, default=50,
+                        help="Reamostragens por metrica no calculo da estabilidade dos centroides.")
+    parser.add_argument('--legacy_stability', action='store_true',
+                        help="Reproduz o comportamento antigo do sweep de metricas: maximiza o custo "
+                             "de deslocamento (ou seja, escolhe a metrica MENOS estavel), calcula o "
+                             "custo com cdist euclidiano qualquer que seja a metrica, e usa a "
+                             "similaridade de cosseno como se fosse distancia. Existe apenas como "
+                             "braco de ablacao.")
     parser.add_argument('--clients_per_round', type=int, default=5)
     parser.add_argument('--optimize_clients', action='store_true')
     parser.add_argument('--disable_blockchain', action='store_true', help="Skip the Blockchain ledger (no per-update hashing/duplicate-replay check, no ledger file written)")
@@ -72,7 +91,10 @@ def main():
     args = parser.parse_args()
     print(args)
     host, port = args.host, args.port
-    strategy = get_select_strategy(strategy=args.client_strategy, cluster_size=args.min_cluster_size, seed=args.seed, rounds_per_week=args.rounds_per_week)
+    strategy = get_select_strategy(strategy=args.client_strategy, cluster_size=args.min_cluster_size,
+                                   seed=args.seed, rounds_per_week=args.rounds_per_week,
+                                   distance_fn=args.distance_fn, n_bootstrap=args.n_bootstrap,
+                                   legacy_stability=args.legacy_stability)
     aggregation = Aggregator(aggregation_alg=args.aggregation)
     wandb_config = {
         'project': args.wandb_project,

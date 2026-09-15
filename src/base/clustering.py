@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import heapq
-from logging import INFO
+from logging import INFO, WARNING
 from collections import defaultdict
 from src.utils.logger import log
 from typing import Optional, Callable
@@ -18,8 +18,34 @@ from scipy.optimize import linear_sum_assignment
 
 
 def hassanat_distance(p1: np.ndarray, p2: np.ndarray):
-    d =  (1 + np.minimum(p1, p2)) / (1 + np.maximum(p1, p2))
+    r"""Distancia de Hassanat, com o ramo para valores NEGATIVOS.
+
+    A definicao tem dois casos:
+        min >= 0:  d = 1 - (1 + min) / (1 + max)
+        min <  0:  d = 1 - (1 + min + |min|) / (1 + max + |min|)
+    O deslocamento por |min| existe justamente para manter o quociente em (0, 1] quando a
+    coordenada e negativa. Sem ele, `1 + min` fica negativo enquanto `1 + max` continua
+    positivo, o quociente passa de 1 e a "distancia" sai NEGATIVA — o que quebra a metrica
+    (e, no sweep, faz esta metrica vencer qualquer criterio de minimizacao). Importa aqui
+    porque as assinaturas latentes sao `z_mean`, sem restricao de sinal.
+    """
+    lo = np.minimum(p1, p2)
+    hi = np.maximum(p1, p2)
+    shift = np.where(lo >= 0, 0.0, -lo)
+    d = (1 + lo + shift) / (1 + hi + shift)
+    return float(np.sum(1 - d))
+
+def hassanat_distance_legacy(p1: np.ndarray, p2: np.ndarray):
+    """Versao anterior da `hassanat_distance`, SEM o ramo para valores negativos.
+
+    Pode devolver valores negativos quando as coordenadas sao sinalizadas (o caso das
+    assinaturas `z_mean`), o que a desqualifica como metrica. Mantida apenas para o modo
+    `legacy_stability`, que existe para reproduzir o comportamento antigo como braco de
+    ablacao. Nao use em codigo novo.
+    """
+    d = (1 + np.minimum(p1, p2)) / (1 + np.maximum(p1, p2))
     return np.sum(1 - d)
+
 
 def minkowski_distance(p1: np.ndarray, p2: np.ndarray, p: int = 3) -> float:
     r"""
@@ -108,6 +134,26 @@ def cosine_similarity(p1: np.ndarray, p2: np.ndarray) -> float:
     return 1 - cosine(p1, p2)
 
 
+def cosine_distance(p1: np.ndarray, p2: np.ndarray) -> float:
+    r"""
+    Calculate the Cosine DISTANCE.
+
+    Follows the equation: $$d\left(x, y\right)=1 - \frac{x\cdot y}{\left|x\right|\left|y\right|}$$
+
+    `scipy.spatial.distance.cosine` JA devolve essa distancia. A `cosine_similarity` acima faz
+    `1 - cosine(...)`, ou seja, devolve a SIMILARIDADE — usada como `distance_fn` ela inverte a
+    escolha do medoide em `get_representatives` e o roubo de membros em `_enforce_min_cluster_size`.
+    Mantida apenas para o modo de compatibilidade (`legacy_stability`).
+
+    Args:
+        p1 (float): Point 1.
+        p2 (float): Point 2
+
+    Returns:
+        float: The distance
+    """
+    return cosine(p1, p2)
+
 
 def chebyshev_distance(p1: np.ndarray, p2: np.ndarray) -> float:
     r"""
@@ -173,6 +219,10 @@ class BaseClustering(BaseEstimator, ClusterMixin):
         return self.labels_
 
     def _enforce_min_cluster_size(self, labels):
+        # Copia: o metodo reatribui rotulos in-place e `labels` vem direto do
+        # AgglomerativeClustering do chamador — mutar o array dele e devolver o mesmo objeto
+        # tornava `fit` nao-idempotente sobre o resultado bruto.
+        labels = np.asarray(labels).copy()
         n_clients = len(labels)
         cluster_map = defaultdict(list)
         for idx, label in enumerate(labels):
@@ -237,6 +287,11 @@ class BaseClustering(BaseEstimator, ClusterMixin):
         representatives = []
         for cluster_idx in range(self.n_clusters):
             indices = np.where(self.labels_ == cluster_idx)[0]
+            if len(indices) == 0:
+                # Sem a guarda, `min()` sobre uma sequencia vazia levanta ValueError e o sweep
+                # inteiro cai no fallback aleatorio — por causa de UM cluster vazio.
+                log(WARNING, f"Cluster {cluster_idx} vazio: nenhum representante extraido dele.")
+                continue
             cluster_points = self.X_[indices]
 
             centroid = np.mean(cluster_points, axis=0)
@@ -256,12 +311,39 @@ class BaseClustering(BaseEstimator, ClusterMixin):
                 centroids.append(None)
         return centroids
 
-    def centroid_stability(self, X, n_bootstrap=50, random_state=0):
+    def _pairwise_cost(self, A: np.ndarray, B: np.ndarray) -> np.ndarray:
+        """Matriz de custos entre dois conjuntos de centroides sob `self.distance_fn`."""
+        cost = np.zeros((len(A), len(B)))
+        for i in range(len(A)):
+            for j in range(len(B)):
+                cost[i, j] = self.distance_fn(A[i], B[j])
+        return cost
+
+    def dispersion(self, X: np.ndarray) -> float:
+        """Distancia media par-a-par de X sob `self.distance_fn`: a escala do espaco NESTA metrica.
+
+        E o que torna o custo de deslocamento comparavel entre metricas — manhattan, canberra e
+        euclidean-squared vivem em escalas numericas diferentes, entao comparar o custo cru entre
+        elas e comparar unidades diferentes."""
+        n = len(X)
+        if n < 2:
+            return 0.0
+        d = self._compute_distance_matrix(X)
+        return float(d[np.triu_indices(n, k=1)].mean())
+
+    def centroid_stability(self, X, n_bootstrap=50, random_state=0, legacy: bool=False):
         """
         Evaluate centroid stability via bootstrapping.
 
-        Returns dict with base centroids, bootstrap stability scores,
-        mean stability, and std stability.
+        O escore e o CUSTO MEDIO DE DESLOCAMENTO dos centroides entre a clusterizacao base e a de
+        cada reamostragem, apos o matching hungaro: **menor = mais estavel**. Quem escolhe a
+        metrica tem de MINIMIZAR `normalized_cost` (ver `selection_strategy`).
+
+        `legacy=True` reproduz o comportamento antigo: custo euclidiano (`cdist`) qualquer que
+        seja `self.distance_fn`, e sem normalizacao.
+
+        Returns dict with base centroids, per-bootstrap costs, mean/std, the metric scale and the
+        normalized cost.
         """
         rng = np.random.RandomState(random_state)
 
@@ -282,21 +364,30 @@ class BaseClustering(BaseEstimator, ClusterMixin):
 
         for centroids in bootstrap_centroids:
             valid_centroids = np.vstack([c for c in centroids if c is not None])
-            cost_matrix = cdist(valid_base_centroids, valid_centroids)
+            cost_matrix = (cdist(valid_base_centroids, valid_centroids) if legacy
+                           else self._pairwise_cost(valid_base_centroids, valid_centroids))
             row_ind, col_ind = linear_sum_assignment(cost_matrix)
             stability_scores.append(cost_matrix[row_ind, col_ind].mean())
+
+        mean_cost = float(np.mean(stability_scores))
+        scale = 1.0 if legacy else self.dispersion(X)
+        normalized_cost = mean_cost / scale if scale > 0 else np.inf
 
         return {
             "base_centroids": base_centroids,
             "stability_scores": stability_scores,
-            "mean_stability": np.mean(stability_scores),
-            "std_stability": np.std(stability_scores)
+            # Nome legado: sempre foi um custo, nunca uma "estabilidade" a maximizar.
+            "mean_stability": mean_cost,
+            "std_stability": float(np.std(stability_scores)),
+            "mean_cost": mean_cost,
+            "scale": scale,
+            "normalized_cost": normalized_cost,
         }
 
 
 if __name__ == "__main__":
     parser = ArgumentParser()
-    parser.add_argument('--distance_fn', type=str, default='euclidian-squared', help="['hassanat', 'euclidean', 'manhattan', 'cosine-similarity', 'minkowski', 'chebyshev', 'euclidian-squared','canberra']")
+    parser.add_argument('--distance_fn', type=str, default='euclidian-squared', help="['hassanat', 'euclidean', 'manhattan', 'cosine', 'minkowski', 'chebyshev', 'euclidian-squared','canberra']")
     parser.add_argument('--location', type=str, default='austin',help="['austin', 'newyork', 'california', 'puertorico']")
     parser.add_argument('--latent_path', type=str, default='etc/TimeVAE/austin/results/clusters/client_latents_by_dim_austin.json')
 
@@ -304,7 +395,7 @@ if __name__ == "__main__":
     log(INFO, args)
     available_distance_fn = {'hassanat': hassanat_distance, 'euclidian': euclidean_distance,
                              'manhattan': manhattan,
-                             'cosine-similarity': cosine_similarity,
+                             'cosine': cosine_distance,
                              'minkowski': minkowski_distance,
                              'chebyshev': chebyshev_distance,
                              'euclidian-squared': squared_euclidean_distance,

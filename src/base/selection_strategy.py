@@ -9,11 +9,36 @@ from src.base.clustering import (
     squared_euclidean_distance,
     manhattan,
     cosine_similarity,
+    cosine_distance,
     hassanat_distance,
+    hassanat_distance_legacy,
     minkowski_distance,
     chebyshev_distance,
     canberra_distance
 )
+
+
+# As 8 metricas varridas a cada re-clusterizacao. `cosine` usa a DISTANCIA de cosseno; o modo
+# legado troca por `cosine_similarity` (que devolve similaridade) para reproduzir o comportamento
+# antigo bit a bit — ver `cosine_distance` em clustering.py.
+DISTANCE_FUNCTIONS = {
+    'euclidean': euclidean_distance,
+    'euclidean-squared': squared_euclidean_distance,
+    'manhattan': manhattan,
+    'cosine': cosine_distance,
+    'hassanat': hassanat_distance,
+    'minkowski': minkowski_distance,
+    'chebyshev': chebyshev_distance,
+    'canberra': canberra_distance
+}
+
+# O modo legado reproduz o codigo antigo inteiro: a chave 'cosine-similarity' (similaridade
+# usada como distancia) e a hassanat sem o ramo negativo. Sob o criterio antigo (argmax de um
+# custo) a hassanat quebrada era inerte, porque produzia custos negativos.
+LEGACY_DISTANCE_FUNCTIONS = dict(DISTANCE_FUNCTIONS)
+del LEGACY_DISTANCE_FUNCTIONS['cosine']
+LEGACY_DISTANCE_FUNCTIONS['hassanat'] = hassanat_distance_legacy
+LEGACY_DISTANCE_FUNCTIONS['cosine-similarity'] = cosine_similarity
 
 
 class BaseSelectionStrategy(ABC):
@@ -22,112 +47,159 @@ class BaseSelectionStrategy(ABC):
         pass
 
 
-class TimeVAE(BaseSelectionStrategy):
-    def __init__(self, min_cluster_size=1, n_bootstrap=50):
+class _BaseRepresentativeSelection(BaseSelectionStrategy):
+    """Nucleo comum das estrategias baseadas na assinatura latente do TimeVAE.
+
+    As duas subclasses (comite fixo e comite semanal) diferiam so na CHAVE usada para ler o
+    latente de cada cliente e na politica de cache; o sweep de metricas, a clusterizacao e a
+    extracao dos medoides eram ~70 linhas duplicadas. Aqui isso vive uma vez so.
+
+    Escolha da metrica: `BaseClustering.centroid_stability` devolve o CUSTO medio de deslocamento
+    dos centroides entre bootstraps, entao a metrica boa e a de MENOR custo. O codigo antigo
+    guardava o maior, ou seja, escolhia a metrica menos estavel; `legacy_stability=True`
+    reproduz aquele comportamento para servir de braco de ablacao.
+    """
+
+    def __init__(self, min_cluster_size: int=1, n_bootstrap: int=50, distance_fn: str=None,
+                 legacy_stability: bool=False, seed: int=0):
         self.min_cluster_size = min_cluster_size
         self.n_bootstrap = n_bootstrap
+        self.legacy_stability = legacy_stability
+        self.seed = seed
+        self._rng = random.Random(seed)
+
+        self.round_counter = 0
         self.cached_representatives = None
+        # Uma entrada por chamada de select(): metrica vencedora, custo, rotulos e comite.
+        # O servidor persiste isso em etc/fl/logs/<Model>/selection_log.jsonl.
+        self.selection_log = []
 
-        self.available_distances = {
-            'euclidean': euclidean_distance,
-            'euclidean-squared': squared_euclidean_distance,
-            'manhattan': manhattan,
-            'cosine-similarity': cosine_similarity,
-            'hassanat': hassanat_distance,
-            'minkowski': minkowski_distance,
-            'chebyshev': chebyshev_distance,
-            'canberra': canberra_distance
-        }
+        available = LEGACY_DISTANCE_FUNCTIONS if legacy_stability else DISTANCE_FUNCTIONS
+        if distance_fn:
+            if distance_fn not in available:
+                raise KeyError(f"distance_fn '{distance_fn}' invalida. Opcoes: {sorted(available)}")
+            # Metrica fixada: pula o sweep (8 metricas x n_bootstrap clusterizacoes por rodada).
+            available = {distance_fn: available[distance_fn]}
+        self.available_distances = dict(available)
 
-    def select(self, registered_clients, num_required, client_metadata=None):
-        available_cids = list(registered_clients.keys())
-        if len(available_cids) <= num_required:
-            return available_cids
+    # ------------------------------------------------------------------ latentes
+    def _collect_latents(self, registered_clients, week_key=None):
+        """(latentes, cids) dos clientes que tem assinatura utilizavel nesta janela.
 
-        # Retorna o cache se já tivermos calculado os representantes
-        if self.cached_representatives is not None:
-            log(INFO, "Usando comitê de representantes em cache (Fixo).")
-            return self.cached_representatives
-
-        log(INFO, "Primeira execução: Calculando clientes representativos baseados no espaço latente global...")
-
-        latents_list = []
-        valid_cids = []
-
-        for cid in available_cids:
-            client_data = registered_clients[cid]
-            if 'latent_space' in client_data:
-                latents_list.append(client_data['latent_space'])
+        `week_key=None` le o vetor plano (comite fixo); com chave, le `latent_space[week_key]`
+        (comite semanal). Cliente sem a chave e pulado com aviso."""
+        latents, valid_cids = [], []
+        for cid in registered_clients:
+            latent = registered_clients[cid].get('latent_space')
+            if latent is None:
+                log(WARNING, f"Cliente {cid} ignorado: 'latent_space' ausente.")
+                continue
+            if week_key is None:
+                latents.append(latent)
+                valid_cids.append(cid)
+            elif isinstance(latent, dict) and week_key in latent:
+                latents.append(latent[week_key])
                 valid_cids.append(cid)
             else:
-                log(WARNING, f"Cliente {cid} ignorado: 'latent_space' ausente.")
+                log(WARNING, f"Cliente {cid} nao possui dados latentes para {week_key} ou formato incorreto.")
+        return latents, valid_cids
 
-        if len(valid_cids) <= num_required:
-            return valid_cids
-
-        X_latents = np.array(latents_list)
-
-        # Avaliação de métricas
-        best_metric_name = None
-        best_mean_stability = -np.inf
-
+    # ------------------------------------------------------------------ sweep
+    def _pick_metric(self, X_latents, num_required):
+        """Varre as metricas disponiveis e devolve (nome, fn, resultado) da melhor, ou None."""
+        best = None
         for metric_name, dist_fn in self.available_distances.items():
             try:
                 clustering_model = BaseClustering(
                     n_clusters=num_required, distance_fn=dist_fn, min_cluster_size=self.min_cluster_size
                 )
-                results = clustering_model.centroid_stability(X_latents, n_bootstrap=self.n_bootstrap)
+                results = clustering_model.centroid_stability(
+                    X_latents, n_bootstrap=self.n_bootstrap, legacy=self.legacy_stability
+                )
+            except Exception as exc:
+                # Antes era `except Exception: pass`, o que engolia em silencio o ValueError de
+                # _enforce_min_cluster_size ("No valid donor cluster...") e degradava para random.
+                log(WARNING, f"Metrica '{metric_name}' descartada no sweep: "
+                             f"{type(exc).__name__}: {exc}")
+                continue
 
-                if results["mean_stability"] > best_mean_stability:
-                    best_mean_stability = results["mean_stability"]
-                    best_metric_name = metric_name
-            except Exception:
-                pass
+            if not self.legacy_stability and not np.isfinite(results["normalized_cost"]):
+                log(WARNING, f"Metrica '{metric_name}' descartada: custo normalizado nao finito "
+                             f"({results['normalized_cost']}).")
+                continue
+            if not self.legacy_stability and results["normalized_cost"] < 0:
+                # Custo negativo so acontece se a `distance_fn` nao for uma distancia de verdade;
+                # num argmin ela venceria sempre. Melhor descartar alto do que clusterizar por lixo.
+                log(WARNING, f"Metrica '{metric_name}' descartada: custo normalizado negativo "
+                             f"({results['normalized_cost']:.4f}) — a funcao nao e uma distancia.")
+                continue
 
-        if best_metric_name is None:
-            log(WARNING, "Falha na clusterização. Retornando randômico.")
-            return np.random.choice(valid_cids, num_required, replace=False).tolist()
+            score = results["mean_stability"] if self.legacy_stability else -results["normalized_cost"]
+            if best is None or score > best[0]:
+                best = (score, metric_name, dist_fn, results)
+        return best
 
-        log(INFO, f"Métrica ótima selecionada: {best_metric_name} (Estabilidade: {best_mean_stability:.4f})")
+    # ------------------------------------------------------------------ log
+    def _log_entry(self, week_key, metric, results, representatives, valid_cids,
+                   labels=None, fallback=None):
+        entry = {
+            "round": self.round_counter,
+            "week_key": week_key,
+            "metric": metric,
+            "mean_cost": None if results is None else float(results["mean_cost"]),
+            "scale": None if results is None else float(results["scale"]),
+            "normalized_cost": None if results is None else float(results["normalized_cost"]),
+            "representatives": [str(c) for c in representatives],
+            "n_valid": len(valid_cids),
+            "labels": None if labels is None else {str(c): int(l) for c, l in zip(valid_cids, labels)},
+            "fallback": fallback,
+            "legacy_stability": self.legacy_stability,
+        }
+        self.selection_log.append(entry)
+        return entry
 
-        # Clusterização final
-        best_dist_fn = self.available_distances[best_metric_name]
+    # ------------------------------------------------------------------ nucleo
+    def _cluster_and_select(self, registered_clients, num_required, week_key=None):
+        """Clusteriza os latentes desta janela e devolve (comite, entrada_de_log).
+
+        `entrada['fallback'] is None` significa que a clusterizacao teve exito — so nesse caso o
+        chamador deve cachear o comite."""
+        latents, valid_cids = self._collect_latents(registered_clients, week_key)
+
+        if len(valid_cids) <= num_required:
+            entry = self._log_entry(week_key, None, None, valid_cids, valid_cids,
+                                    fallback="insufficient-latents")
+            return valid_cids, entry
+
+        X_latents = np.array(latents)
+        best = self._pick_metric(X_latents, num_required)
+
+        if best is None:
+            log(WARNING, "Falha na clusterizacao em todas as metricas. Retornando randomico.")
+            selected = self._rng.sample(sorted(valid_cids), num_required)
+            entry = self._log_entry(week_key, None, None, selected, valid_cids,
+                                    fallback="all-metrics-failed")
+            return selected, entry
+
+        _, best_metric_name, best_dist_fn, results = best
+        log(INFO, f"Metrica otima selecionada: {best_metric_name} "
+                  f"(custo normalizado: {results['normalized_cost']:.4f}, "
+                  f"custo bruto: {results['mean_cost']:.4f}, escala: {results['scale']:.4f})")
+
         final_clustering = BaseClustering(
             n_clusters=num_required, distance_fn=best_dist_fn, min_cluster_size=self.min_cluster_size
         )
-        final_clustering.fit_predict(X_latents)
+        labels = final_clustering.fit_predict(X_latents)
         representative_idxs = final_clustering.get_representatives()
-
         selected_clients = [valid_cids[idx] for idx in representative_idxs]
 
-        # Salva em cache para sempre
-        self.cached_representatives = selected_clients
-        return selected_clients
-
-    def __repr__(self):
-        return "TimeVAE Fixed Representative Selection"
+        entry = self._log_entry(week_key, best_metric_name, results, selected_clients,
+                                valid_cids, labels=labels)
+        return selected_clients, entry
 
 
-class TimeVAEWeeklyRepresentativeSelection(BaseSelectionStrategy):
-    def __init__(self, rounds_per_week=10, min_cluster_size=1, n_bootstrap=50):
-        self.rounds_per_week = rounds_per_week
-        self.min_cluster_size = min_cluster_size
-        self.n_bootstrap = n_bootstrap
-
-        self.round_counter = 0
-        self.cached_representatives = None
-        self.cached_week_key = None
-
-        self.available_distances = {
-            'euclidean': euclidean_distance,
-            'euclidean-squared': squared_euclidean_distance,
-            'manhattan': manhattan,
-            'cosine-similarity': cosine_similarity,
-            'hassanat': hassanat_distance,
-            'minkowski': minkowski_distance,
-            'chebyshev': chebyshev_distance,
-            'canberra': canberra_distance
-        }
+class TimeVAE(_BaseRepresentativeSelection):
+    """Comite representativo FIXO: clusteriza uma vez e cacheia o comite para sempre."""
 
     def select(self, registered_clients, num_required, client_metadata=None):
         available_cids = list(registered_clients.keys())
@@ -136,14 +208,33 @@ class TimeVAEWeeklyRepresentativeSelection(BaseSelectionStrategy):
 
         self.round_counter += 1
 
-        # Descobre qual é a semana atual baseada na rodada
-        week_idx = ((self.round_counter - 1) // self.rounds_per_week) + 1
+        if self.cached_representatives is not None:
+            log(INFO, "Usando comite de representantes em cache (Fixo).")
+            return self.cached_representatives
 
-        # Limita o índice à maior semana efetivamente disponível entre os clientes: em rodadas
-        # altas (week_idx > nº de semanas dos dados) todos seriam pulados e cairíamos em random.
-        # Ao saturar na última semana, seguimos re-clusterizando com o dado mais recente.
+        log(INFO, "Primeira execucao: Calculando clientes representativos baseados no espaco latente global...")
+        selected, entry = self._cluster_and_select(registered_clients, num_required)
+        if entry["fallback"] is None:
+            self.cached_representatives = selected
+        return selected
+
+    def __repr__(self):
+        return "TimeVAE Fixed Representative Selection"
+
+
+class TimeVAEWeeklyRepresentativeSelection(_BaseRepresentativeSelection):
+    """Comite representativo SEMANAL: re-clusteriza quando a janela semanal muda."""
+
+    def __init__(self, rounds_per_week: int=10, **kwargs):
+        super().__init__(**kwargs)
+        self.rounds_per_week = rounds_per_week
+        self.cached_week_key = None
+
+    @staticmethod
+    def _max_week_idx(registered_clients):
+        """Maior indice de semana efetivamente presente nas assinaturas dos clientes."""
         max_week_idx = 0
-        for cid in available_cids:
+        for cid in registered_clients:
             latent = registered_clients[cid].get('latent_space')
             if isinstance(latent, dict):
                 for key in latent:
@@ -151,90 +242,64 @@ class TimeVAEWeeklyRepresentativeSelection(BaseSelectionStrategy):
                         max_week_idx = max(max_week_idx, int(key.split('_')[1]))
                     except (IndexError, ValueError):
                         continue
+        return max_week_idx
+
+    def select(self, registered_clients, num_required, client_metadata=None):
+        available_cids = list(registered_clients.keys())
+        if len(available_cids) <= num_required:
+            return available_cids
+
+        self.round_counter += 1
+
+        # Descobre qual e a semana atual baseada na rodada
+        week_idx = ((self.round_counter - 1) // self.rounds_per_week) + 1
+
+        # Limita o indice a maior semana efetivamente disponivel entre os clientes: em rodadas
+        # altas (week_idx > no de semanas dos dados) todos seriam pulados e cairiamos em random.
+        # Ao saturar na ultima semana, seguimos re-clusterizando com o dado mais recente.
+        max_week_idx = self._max_week_idx(registered_clients)
         if max_week_idx > 0:
             week_idx = min(week_idx, max_week_idx)
 
         current_week_key = f"week_{week_idx}"
 
-        # Verifica se podemos usar o cache
         if self.cached_representatives is not None and self.cached_week_key == current_week_key:
             log(INFO, f"Usando representantes em cache da {current_week_key}. (Rodada {self.round_counter})")
             return self.cached_representatives
 
-        log(INFO,
-            f"Nova janela detectada ({current_week_key}). Calculando clusters para a rodada {self.round_counter}...")
+        log(INFO, f"Nova janela detectada ({current_week_key}). "
+                  f"Calculando clusters para a rodada {self.round_counter}...")
 
-        latents_list = []
-        valid_cids = []
-
-        for cid in available_cids:
-            client_data = registered_clients[cid]
-            if 'latent_space' in client_data and current_week_key in client_data['latent_space']:
-                latents_list.append(client_data['latent_space'][current_week_key])
-                valid_cids.append(cid)
-            else:
-                log(WARNING, f"Cliente {cid} não possui dados latentes para {current_week_key} ou formato incorreto.")
-
-        if len(valid_cids) <= num_required:
-            return valid_cids
-
-        X_latents = np.array(latents_list)
-
-        # Avaliação de métricas
-        best_metric_name = None
-        best_mean_stability = -np.inf
-
-        for metric_name, dist_fn in self.available_distances.items():
-            try:
-                clustering_model = BaseClustering(
-                    n_clusters=num_required, distance_fn=dist_fn, min_cluster_size=self.min_cluster_size
-                )
-                results = clustering_model.centroid_stability(X_latents, n_bootstrap=self.n_bootstrap)
-
-                if results["mean_stability"] > best_mean_stability:
-                    best_mean_stability = results["mean_stability"]
-                    best_metric_name = metric_name
-            except Exception:
-                pass
-
-        if best_metric_name is None:
-            log(WARNING, "Falha na clusterização semanal. Retornando randômico.")
-            return np.random.choice(valid_cids, num_required, replace=False).tolist()
-
-        log(INFO, f"Métrica ótima selecionada: {best_metric_name} (Estabilidade: {best_mean_stability:.4f})")
-
-        # Clusterização final
-        best_dist_fn = self.available_distances[best_metric_name]
-        final_clustering = BaseClustering(
-            n_clusters=num_required, distance_fn=best_dist_fn, min_cluster_size=self.min_cluster_size
-        )
-        final_clustering.fit_predict(X_latents)
-        representative_idxs = final_clustering.get_representatives()
-
-        selected_clients = [valid_cids[idx] for idx in representative_idxs]
-
-        # Atualiza o cache para a nova semana
-        self.cached_representatives = selected_clients
-        self.cached_week_key = current_week_key
-        return selected_clients
+        selected, entry = self._cluster_and_select(registered_clients, num_required,
+                                                   week_key=current_week_key)
+        if entry["fallback"] is None:
+            self.cached_representatives = selected
+            self.cached_week_key = current_week_key
+        return selected
 
     def __repr__(self):
         return f"TimeVAE Weekly Representative Selection (Rounds/Week: {self.rounds_per_week})"
 
+
 class RandomSelection(BaseSelectionStrategy):
     def __init__(self, seed: int = 0):
         self._rng = random.Random(seed)
+        self.selection_log = []
+        self.round_counter = 0
 
     def select(self, registered_clients, num_required, client_metadata=None):
-        # Ordena para que a amostra dependa só de (seed, clientes registrados),
-        # não da ordem de conexão TCP (que é uma condição de corrida entre processos)
+        # Ordena para que a amostra dependa so de (seed, clientes registrados),
+        # nao da ordem de conexao TCP (que e uma condicao de corrida entre processos)
+        self.round_counter += 1
         available = sorted(registered_clients)
-        if len(available) < num_required:
-            return available
-        return self._rng.sample(available, num_required)
-
-    def __repr__(self):
-        return "Random Selection"
+        selected = available if len(available) < num_required else self._rng.sample(available, num_required)
+        self.selection_log.append({
+            "round": self.round_counter, "week_key": None, "metric": None,
+            "mean_cost": None, "scale": None, "normalized_cost": None,
+            "representatives": [str(c) for c in selected], "n_valid": len(available),
+            "labels": None, "fallback": None, "legacy_stability": False,
+        })
+        return selected
 
     def __repr__(self):
         return "Random Selection"
