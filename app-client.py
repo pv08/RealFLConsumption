@@ -124,7 +124,15 @@ def main():
     parser.add_argument('--custom_seats', type=str, default=None,
                         help="[DEPRECADO] Alias de --custom_seas, mantido pela grafia antiga.")
     parser.add_argument('--trend_poly', type=int, default=0)
-    parser.add_argument('--use_residual_conn', action='store_true')
+    parser.add_argument('--use_residual_conn', action='store_true', default=True,
+                        help="Conexao residual convolucional do decoder. LIGADA por default: sem ela, e com --trend_poly 0 e sem --custom_seas, o decoder fica reduzido ao LevelModel, que emite uma CONSTANTE por canal repetida nos num_lags passos. A reconstrucao sai plana, e o latente so consegue codificar o nivel medio de cada canal — forma, picos e perfil diario ficam inalcancaveis. Use --no_residual_conn para reproduzir esse regime.")
+    parser.add_argument('--no_residual_conn', action='store_false', dest='use_residual_conn',
+                        help="Desliga a conexao residual (ver --use_residual_conn).")
+    parser.add_argument('--timevae_batch_size', type=int, default=16,
+                        help="Batch do treino do TimeVAE de selecao, separado do --batch_size do "
+                             "regressor federado (16 e o regime da referencia; a simulacao roda o "
+                             "regressor com 1024). Tem de ser o MESMO usado no pre-treino, porque "
+                             "entra no hash do checkpoint. None/0 usa --batch_size.")
 
     #    Forma da loss de reconstrucao.
     parser.add_argument('--reconstruction_wt', type=float, default=3.0)

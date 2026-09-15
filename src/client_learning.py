@@ -54,6 +54,15 @@ class ClientLearning:
 
         self.model = None
 
+    def selection_batch_size(self) -> int:
+        """Batch do TimeVAE de seleção.
+
+        Separado do `--batch_size` do regressor federado de propósito: eles não têm por que ser
+        iguais (o regime da referência treina o VAE com 16 e a simulação roda o regressor com
+        1024), e o batch entra no HASH do checkpoint — com um so valor, pré-treinar a assinatura
+        fora da simulação produziria um arquivo que a simulação nunca encontraria."""
+        return getattr(self.args, "timevae_batch_size", None) or self.args.batch_size
+
     def _build_selection_vae(self, latent_dim: int, hidden_dims=None, sel_channels=None,
                              cond_dim: int=None):
         """TimeVAE do mecanismo de SELEÇÃO. Espelha `_build_generative_vae`, com uma diferença
@@ -86,7 +95,7 @@ class ClientLearning:
                "mean_axis_wt": mean_axis_wt, "mean_time_wt": mean_time_wt, "mean_feat_wt": mean_feat_wt,
                "var_wt": var_wt, "grad_wt": grad_wt,
                "channel_wt": None if channel_wt is None else [round(float(v), 6) for v in channel_wt],
-               "batch_size": self.args.batch_size,
+               "batch_size": self.selection_batch_size(),
                # A seed muda init, ordem dos batches e, portanto, os pesos: réplicas com sementes
                # diferentes precisam de arquivos diferentes.
                "seed": self.args.seed}
@@ -128,7 +137,7 @@ class ClientLearning:
         channel_wt = self.build_channel_wt(parse_channel_weights(getattr(a, "channel_wt", None)),
                                            channels=gen_idx)
 
-        train_loader, val_loader = self._load_data(shuffle=True)
+        train_loader, val_loader = self._load_data(shuffle=True, batch_size=self.selection_batch_size())
 
         mkdir_if_not_exists(f'etc/TimeVAE/{a.loc}/ckpt/')
         mkdir_if_not_exists(f'etc/TimeVAE/{a.loc}/logs/')
@@ -998,9 +1007,10 @@ class ClientLearning:
             T.cuda.empty_cache()
         gc.collect()
 
-    def _load_data(self, shuffle: bool=False):
-        train_loader = DataLoader(self.train_dataset, batch_size=self.args.batch_size, shuffle=shuffle, num_workers=self.args.num_workers, pin_memory=True)
-        val_loader = DataLoader(self.val_dataset, batch_size=self.args.batch_size, shuffle=shuffle, num_workers=self.args.num_workers, pin_memory=True)
+    def _load_data(self, shuffle: bool=False, batch_size: int=None):
+        batch_size = batch_size or self.args.batch_size
+        train_loader = DataLoader(self.train_dataset, batch_size=batch_size, shuffle=shuffle, num_workers=self.args.num_workers, pin_memory=True)
+        val_loader = DataLoader(self.val_dataset, batch_size=batch_size, shuffle=shuffle, num_workers=self.args.num_workers, pin_memory=True)
         return train_loader, val_loader
 
 
