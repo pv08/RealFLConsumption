@@ -5,7 +5,7 @@ import torch as T
 import time
 from logging import INFO, WARNING, ERROR
 from src.comm import libclient
-from src.utils.functions import seed_all
+from src.utils.functions import is_disabled, parse_custom_seas, seed_all
 from src.utils.logger import log
 from src.utils.gpu_lock import GPULock
 from src.utils.process_executor import ProcessExecutor
@@ -99,26 +99,90 @@ def main():
     parser.add_argument("--reg2", type=float, default=0.0)
     parser.add_argument("--patience", type=int, default=50)
 
-    # 4. TimeVAE model args
-    parser.add_argument("--latent_dim", type=int, default=8)
-    parser.add_argument("--timevae_epochs", type=int, default=1)
+    # 4. TimeVAE model args (assinatura latente usada pela selecao de clientes).
+    #    Os defaults sao o regime que funcionou no lado generativo (braco A6): condicional nos
+    #    canais endogenos, peso por canal e arquitetura da referencia. Cada eixo se desliga
+    #    explicitamente ('none' / --mean_axis_wt), para que um braco possa pedir o regime antigo.
+    parser.add_argument("--latent_dim", type=int, default=8,
+                        help="Dimensao do espaco latente. E O ESPACO DO CLUSTERING: tem de ser "
+                             "IDENTICA em todos os clientes da simulacao.")
+    parser.add_argument("--timevae_epochs", type=int, default=200,
+                        help="Epocas de treino do TimeVAE de selecao (distinto de --epochs, que e "
+                             "do regressor federado). Valores baixos produzem assinatura inutil "
+                             "sem nenhum erro visivel.")
     parser.add_argument("--samples_per_week", type=int, default=672,
                         help="Janelas consecutivas por 'semana' no modo weekly-representativeness "
                              "(default 672 = 7 dias x 96 passos/dia a 15 min).")
-    parser.add_argument('--custom_seats', type=any, default=None)
-    parser.add_argument('--hidden_dims', type=list, default=[2, 4, 8])
+    parser.add_argument('--hidden_dims', type=int, nargs='+', default=[50, 100, 200],
+                        help="Canais das camadas convolucionais do encoder/decoder. Era "
+                             "type=list, que fazia o argparse quebrar a string da linha de "
+                             "comando caractere a caractere — so o default era utilizavel.")
+    parser.add_argument('--custom_seas', type=str, default=None,
+                        help="Sazonalidades da SeasonalLayer no formato 'NxL[,NxL]' (num_seasons x "
+                             "len_per_season), ex.: '24x4'. So faz sentido com janelas alinhadas "
+                             "ao dia, ja que a camada indexa por posicao na janela.")
+    parser.add_argument('--custom_seats', type=str, default=None,
+                        help="[DEPRECADO] Alias de --custom_seas, mantido pela grafia antiga.")
     parser.add_argument('--trend_poly', type=int, default=0)
-    parser.add_argument('--reconstruction_wt', type=float, default=3.0)
     parser.add_argument('--use_residual_conn', action='store_true')
+
+    #    Forma da loss de reconstrucao.
+    parser.add_argument('--reconstruction_wt', type=float, default=3.0)
+    parser.add_argument('--channel_wt', type=str, default="consumption=20,generation=5",
+                        help="Pesos por canal na loss, 'nome=peso[,nome=peso]'. Sem eles a soma e "
+                             "uniforme sobre os 44 canais e o consumo fica com ~1%% da loss (o "
+                             "resto vai para clima e canais determinísticos como `minute`, que sao "
+                             "IDENTICOS entre clientes da mesma regiao). 'none' desliga.")
+    parser.add_argument('--mean_time_wt', type=float, default=None,
+                        help="Peso do termo que casa a media ao longo do TEMPO (default 0.0: a "
+                             "referencia deixa este termo comentado, porque uma reconstrucao "
+                             "achatada no nivel certo ja o satisfaz).")
+    parser.add_argument('--mean_feat_wt', type=float, default=None,
+                        help="Peso do termo que casa a media sobre as FEATURES (default 1.0: e o "
+                             "unico termo de media ativo na referencia).")
+    parser.add_argument('--mean_axis_wt', type=float, default=None,
+                        help="[LEGADO] Peso unico aplicado aos DOIS termos de media. Passe 1.0 "
+                             "para reproduzir o regime antigo do VAE de selecao.")
+    parser.add_argument('--var_wt', type=float, default=0.0)
+    parser.add_argument('--grad_wt', type=float, default=0.0)
+    parser.add_argument('--timevae_lr', type=float, default=1e-3)
+    parser.add_argument('--beta', type=float, default=1.0,
+                        help="Peso final do termo KL (beta-VAE).")
+    parser.add_argument('--kl_anneal_frac', type=float, default=0.0,
+                        help="Fracao das epocas em que o KL sobe linearmente de 0 ate --beta.")
+
+    #    Modo condicional: o decoder modela so os canais endogenos e e CONDICIONADO nos exogenos
+    #    (clima/calendario). Assim z carrega apenas o que NAO e explicado pelo contexto — que e
+    #    exatamente o que distingue um cliente de outro.
+    parser.add_argument('--sel_channels', type=str,
+                        default="consumption,generation,leg1v,leg2v,prev_consumption,consumption_change",
+                        help="Canais endogenos modelados pelo decoder do VAE de selecao; o "
+                             "complemento vira condicionamento. Precisa incluir 'consumption'. "
+                             "'none' treina um VAE incondicional sobre os 44 canais.")
+    parser.add_argument('--cond_dim', type=int, default=32,
+                        help="Dimensao do embedding do contexto exogeno (ConditionEncoder).")
+    parser.add_argument('--allow_legacy_ckpt', action='store_true',
+                        help="Aceita o checkpoint antigo '<cid>-latent_dim_<d>.pth', cuja config de "
+                             "treino NAO e verificavel. Opt-in: automatico, ele sombrearia toda "
+                             "configuracao nova sem nenhum erro.")
 
     # 5. Device args
     parser.add_argument("--gpu_slots", type=int, default=1)
+    parser.add_argument("--lock_dir", type=str, default="/app/lock_dir",
+                        help="Diretorio do flock que arbitra os slots de GPU. O default e o "
+                             "caminho de dentro do container; rodando local, aponte para um "
+                             "diretorio gravavel.")
     parser.add_argument("--cuda", type=bool, default=T.cuda.is_available())
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default=T.device('cuda:0' if T.cuda.is_available() else 'cpu'))
 
     args = parser.parse_args()
-    # mkdir_if_not_exists("/app/lock_dir")
+    # `ClientLearning`/`TimeVAE` leem o atributo `custom_seats`; aqui ele vem parseado da string
+    # 'NxL' de `--custom_seas` (ou da grafia antiga, quando so ela foi passada).
+    args.custom_seats = parse_custom_seas(args.custom_seas or args.custom_seats)
+    args.channel_wt = None if is_disabled(args.channel_wt) else args.channel_wt
+    args.sel_channels = (None if is_disabled(args.sel_channels)
+                         else [c.strip() for c in args.sel_channels.split(",") if c.strip()])
 
     host, port = args.host, args.port
     socket.setdefaulttimeout(3600)
@@ -167,7 +231,7 @@ def main():
                 latent_mode = data.get("latent_mode", "fixed")
 
                 global_model_params = data["weights"]
-                with GPULock(client_id=args.filter_bs, slots=args.gpu_slots):
+                with GPULock(client_id=args.filter_bs, slots=args.gpu_slots, lock_dir=args.lock_dir):
                     num_test_instances, test_loss, test_eval_metrics, latent_space = ProcessExecutor.run_evaluate(
                         args=args,
                         params=global_model_params,
@@ -189,7 +253,7 @@ def main():
                 global_model_params = data["weights"]
                 client_hparams = data.get("hparams", {})
                 log(INFO, f"Hyperparameters received from Server: {client_hparams}")
-                with GPULock(client_id=args.filter_bs, slots=args.gpu_slots):
+                with GPULock(client_id=args.filter_bs, slots=args.gpu_slots, lock_dir=args.lock_dir):
                     res = ProcessExecutor.run_train(
                         args=args,
                         params=global_model_params,

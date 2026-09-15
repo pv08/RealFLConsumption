@@ -18,7 +18,8 @@ from logging import INFO, DEBUG
 from sklearn.metrics import mean_squared_error, mean_absolute_error, mean_absolute_percentage_error, r2_score, mean_pinball_loss
 from collections import OrderedDict, defaultdict
 from src.models.timeVAE.timevae import TimeVAE
-from src.utils.functions import inverse_transform_test, mkdir_if_not_exists, seed_all
+from src.utils.functions import (inverse_transform_test, is_disabled, mkdir_if_not_exists,
+                                 parse_channel_weights, resolve_mean_wts, seed_all)
 from src.utils.logger import log
 from src.data import LocalFileDataset
 from src.utils.early_stopping import EarlyStopping
@@ -53,6 +54,47 @@ class ClientLearning:
 
         self.model = None
 
+    def _build_selection_vae(self, latent_dim: int, hidden_dims=None, sel_channels=None,
+                             cond_dim: int=None):
+        """TimeVAE do mecanismo de SELEÇÃO. Espelha `_build_generative_vae`, com uma diferença
+        que importa: `seq_len = num_lags` (96), e não `num_lags + output_dim` (97) — a seleção
+        codifica a janela de entrada, não a janela+alvo. Os dois checkpoints NÃO são
+        intercambiáveis. Devolve `(vae, gen_idx)`; `gen_idx` é None no modo incondicional."""
+        gen_idx, cond_idx = self.selection_channel_split(sel_channels)
+        cond_dim = cond_dim if cond_dim is not None else getattr(self.args, "cond_dim", 32)
+        vae = TimeVAE(hidden_sizes=hidden_dims or self.args.hidden_dims,
+                      trend_poly=self.args.trend_poly, custom_seats=self.args.custom_seats,
+                      use_residual_conn=self.args.use_residual_conn, seq_len=self.args.num_lags,
+                      feat_dim=self.input_dim, latent_dim=latent_dim, device=self.args.device,
+                      gen_idx=gen_idx, cond_idx=cond_idx,
+                      cond_dim=cond_dim if gen_idx is not None else 0)
+        return vae, gen_idx
+
+    def _selection_vae_config(self, latent_dim: int, epochs: int, gen_idx, channel_wt,
+                              lr, beta, kl_anneal_frac, reconstruction_wt,
+                              mean_axis_wt, mean_time_wt, mean_feat_wt, var_wt, grad_wt):
+        """Tudo que muda os PESOS do VAE de seleção, para o hash do checkpoint.
+
+        O nome antigo codificava só `latent_dim`, então trocar épocas, arquitetura ou forma da
+        loss recarregava o checkpoint velho em silêncio (ou estourava no `load_state_dict`).
+        Mesmo remédio do lado generativo, ver `_gen_config_hash`."""
+        cfg = {"latent_dim": latent_dim, "epochs": epochs, "lr": lr, "beta": beta,
+               "kl_anneal_frac": kl_anneal_frac, "reconstruction_wt": reconstruction_wt,
+               "hidden_dims": list(self.args.hidden_dims), "trend_poly": self.args.trend_poly,
+               "custom_seas": self.args.custom_seats, "use_residual_conn": self.args.use_residual_conn,
+               "seq_len": self.args.num_lags, "feat_dim": self.input_dim,
+               "mean_axis_wt": mean_axis_wt, "mean_time_wt": mean_time_wt, "mean_feat_wt": mean_feat_wt,
+               "var_wt": var_wt, "grad_wt": grad_wt,
+               "channel_wt": None if channel_wt is None else [round(float(v), 6) for v in channel_wt],
+               "batch_size": self.args.batch_size,
+               # A seed muda init, ordem dos batches e, portanto, os pesos: réplicas com sementes
+               # diferentes precisam de arquivos diferentes.
+               "seed": self.args.seed}
+        if gen_idx is not None:
+            cfg["sel_channels"] = gen_idx
+            cfg["cond_dim"] = getattr(self.args, "cond_dim", 32)
+        return cfg
+
     def get_latent_space(self, latent_dim: int=8, epochs: int=8, mode: str="fixed", samples_per_week: int=672):
         """Extrai a assinatura latente do cliente a partir do encoder do TimeVAE.
 
@@ -63,30 +105,69 @@ class ClientLearning:
                       devolve `{f"week_{i}": média_do_bloco}` (i a partir de 1), para o clustering
                       semanal. Requer ordem cronológica das janelas (o `.npy` de treino já é
                       temporalmente ordenado).
-        O checkpoint depende apenas de `latent_dim`, então os dois modos compartilham o mesmo ckpt.
+
+        A forma da loss vem de `self.args` (peso por canal, termos de média, beta, lr), e o
+        checkpoint é nomeado por um hash dessa configuração — os dois modos continuam
+        compartilhando o mesmo arquivo, porque `mode` não muda os pesos, só como o `z_mean` é
+        agregado depois. A assinatura posicional é preservada de propósito: é o que
+        `ProcessExecutor._evaluate_wrapper` chama através da fronteira `spawn`.
         """
-        from src.models.timeVAE.timevae import TimeVAE
-        timevae = TimeVAE(hidden_sizes=self.args.hidden_dims, trend_poly=self.args.trend_poly,
-                          custom_seats=self.args.custom_seats,
-                          use_residual_conn=self.args.use_residual_conn, seq_len=self.args.num_lags,
-                          feat_dim=self.input_dim, latent_dim=latent_dim, device=self.args.device)
+        a = self.args
+        mean_time_wt, mean_feat_wt = resolve_mean_wts(a)
+        mean_axis_wt = getattr(a, "mean_axis_wt", None)
+        lr = getattr(a, "timevae_lr", 1e-3)
+        beta = getattr(a, "beta", 1.0)
+        kl_anneal_frac = getattr(a, "kl_anneal_frac", 0.0)
+        var_wt = getattr(a, "var_wt", 0.0)
+        grad_wt = getattr(a, "grad_wt", 0.0)
+        reconstruction_wt = getattr(a, "reconstruction_wt", None)
+
+        timevae, gen_idx = self._build_selection_vae(latent_dim)
+        # No modo condicional a loss só cobre os canais modelados, então o vetor de pesos tem de
+        # ser restrito a eles — senão o broadcast bate contra o feat_dim errado.
+        channel_wt = self.build_channel_wt(parse_channel_weights(getattr(a, "channel_wt", None)),
+                                           channels=gen_idx)
 
         train_loader, val_loader = self._load_data(shuffle=True)
 
-        mkdir_if_not_exists(f'etc/TimeVAE/{self.args.loc}/ckpt/')
-        mkdir_if_not_exists(f'etc/TimeVAE/{self.args.loc}/logs/')
+        mkdir_if_not_exists(f'etc/TimeVAE/{a.loc}/ckpt/')
+        mkdir_if_not_exists(f'etc/TimeVAE/{a.loc}/logs/')
 
-        if os.path.exists(f'etc/TimeVAE/{self.args.loc}/ckpt/{self.cid}-latent_dim_{latent_dim}.pth'):
-            log(INFO, f"{self.cid}'s TimeVAE model found. Loading state dict")
-            timevae.load_state_dict(T.load(f'etc/TimeVAE/{self.args.loc}/ckpt/{self.cid}-latent_dim_{latent_dim}.pth', map_location=self.args.device))
+        cfg = self._selection_vae_config(latent_dim, epochs, gen_idx, channel_wt, lr, beta,
+                                         kl_anneal_frac, reconstruction_wt, mean_axis_wt,
+                                         mean_time_wt, mean_feat_wt, var_wt, grad_wt)
+        cond_tag = "-cond" if gen_idx is not None else ""
+        stem = f'{self.cid}-sel{cond_tag}-ld{latent_dim}-{self._gen_config_hash(cfg)}'
+        ckpt = f'etc/TimeVAE/{a.loc}/ckpt/{stem}.pth'
+        legacy = f'etc/TimeVAE/{a.loc}/ckpt/{self.cid}-latent_dim_{latent_dim}.pth'
+
+        if os.path.exists(ckpt):
+            log(INFO, f"{self.cid}'s selection TimeVAE found at {ckpt}. Loading state dict")
+            timevae.load_state_dict(T.load(ckpt, map_location=a.device))
+        elif getattr(a, "allow_legacy_ckpt", False) and os.path.exists(legacy):
+            # Opt-in de propósito: automático, um checkpoint legado sombrearia TODA configuração
+            # nova (channel_wt, condicional, épocas) — o run carregaria o modelo velho em vez de
+            # treinar o pedido, sem erro nenhum.
+            log(INFO, f"{self.cid}: no checkpoint for the current config ({ckpt}); --allow_legacy_ckpt "
+                      f"is set, so loading the LEGACY checkpoint {legacy}. Its training config is NOT "
+                      f"verifiable and probably does not match the flags you just passed.")
+            timevae.load_state_dict(T.load(legacy, map_location=a.device))
         else:
-            log(INFO, f"{self.cid}'s TimeVAE model for latent dim {latent_dim} not found. Training client's model")
-            timevae, train_val_log = self.fit_timevae(timevae, train_loader, val_loader, epochs)
-            T.save(timevae.state_dict(), f'etc/TimeVAE/{self.args.loc}/ckpt/{self.cid}-latent_dim_{latent_dim}.pth')
-
-            with open(f'etc/TimeVAE/{self.args.loc}/logs/{self.cid}-latent_dim-{latent_dim}-train_val.pkl', "wb") as f:
+            log(INFO, f"{self.cid}'s selection TimeVAE for latent dim {latent_dim} not found. "
+                      f"Training client's model: {cfg}")
+            timevae, train_val_log = self.train_timevae(
+                timevae, train_loader, val_loader, epochs, lr=lr, beta=beta,
+                kl_anneal_epochs=int(kl_anneal_frac * epochs), reconstruction_wt=reconstruction_wt,
+                mean_axis_wt=1.0 if mean_axis_wt is None else mean_axis_wt,
+                var_wt=var_wt, grad_wt=grad_wt,
+                mean_time_wt=mean_time_wt, mean_feat_wt=mean_feat_wt, channel_wt=channel_wt,
+                log_every=getattr(a, "log_every", None))
+            T.save(timevae.state_dict(), ckpt)
+            with open(f'etc/TimeVAE/{a.loc}/logs/{stem}-train_val.pkl', "wb") as f:
                 pickle.dump(train_val_log, f)
-                log(INFO, f"TimeVAE training log saved on etc/TimeVAE/{self.args.loc}/logs/{self.cid}-latent_dim-{latent_dim}-train_val.pkl")
+            with open(f'etc/TimeVAE/{a.loc}/logs/{stem}-config.json', "w") as f:
+                json.dump(cfg, f, indent=2, default=str)
+            log(INFO, f"Selection TimeVAE saved on {ckpt}")
 
         timevae.eval()
         latent_vectors = []
@@ -205,31 +286,42 @@ class ClientLearning:
             return None
         return w
 
-    def generative_channel_split(self, gen_channels=None):
-        """Partição dos canais para a geração condicional: (gen_idx, cond_idx).
+    def channel_split(self, channels, flag: str="--gen_channels"):
+        """Partição dos canais para o VAE condicional: (modelados, condicionantes).
 
-        `gen_idx` são os canais que o gerador MODELA (endógenos: consumo, geração, tensões e
-        derivados); `cond_idx` é o complemento (clima e calendário), que condiciona o decoder e
-        é copiado de uma janela real na amostragem — são exógenos ou determinísticos, não faz
-        sentido inventá-los. Retorna (None, None) quando a geração condicional está desligada."""
-        gen_channels = gen_channels if gen_channels is not None else getattr(self.args, "gen_channels", None)
-        if not gen_channels:
+        Os canais MODELADOS são os endógenos do medidor (consumo, geração, tensões e derivados);
+        o complemento (clima e calendário) condiciona o decoder — são exógenos ou determinísticos
+        e idênticos entre os clientes de uma mesma região, então não faz sentido nem inventá-los
+        (na geração) nem gastar capacidade latente com eles (na seleção). `(None, None)` quando o
+        modo condicional está desligado. `flag` só nomeia a opção nas mensagens de erro, já que a
+        partição serve tanto ao `--gen_channels` quanto ao `--sel_channels`."""
+        if not channels:
             return None, None
-        gen_idx = sorted({self.channel_index(name) for name in gen_channels})
+        gen_idx = sorted({self.channel_index(name) for name in channels})
         cond_idx = [j for j in range(self.input_dim) if j not in set(gen_idx)]
         if not cond_idx:
             raise ValueError(
-                f"Client {self.cid}: --gen_channels covers all {self.input_dim} channels, so there is "
-                f"nothing left to condition on. Drop the flag to train an unconditional generator."
+                f"Client {self.cid}: {flag} covers all {self.input_dim} channels, so there is "
+                f"nothing left to condition on. Pass 'none' to train an unconditional model."
             )
         cons = self._derive_consumption_index()
         if cons not in gen_idx:
             raise ValueError(
-                f"Client {self.cid}: --gen_channels must include 'consumption' (channel {cons}) — it is "
-                f"the forecasting target, so y_syn would otherwise be copied from real data and TSTR "
-                f"would measure nothing. Got channels {sorted(gen_idx)}."
+                f"Client {self.cid}: {flag} must include 'consumption' (channel {cons}) — it is the "
+                f"forecasting target and the only channel that actually distinguishes one client "
+                f"from another. Got channels {sorted(gen_idx)}."
             )
         return gen_idx, cond_idx
+
+    def generative_channel_split(self, gen_channels=None):
+        """Partição de canais do gerador (`--gen_channels`). Ver `channel_split`."""
+        channels = gen_channels if gen_channels is not None else getattr(self.args, "gen_channels", None)
+        return self.channel_split(channels, flag="--gen_channels")
+
+    def selection_channel_split(self, sel_channels=None):
+        """Partição de canais do VAE de seleção (`--sel_channels`). Ver `channel_split`."""
+        channels = sel_channels if sel_channels is not None else getattr(self.args, "sel_channels", None)
+        return self.channel_split(channels, flag="--sel_channels")
 
     def _stitch_windows(self, X):
         """Monta janelas generativas de comprimento num_lags+output_dim a partir de

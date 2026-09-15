@@ -120,6 +120,33 @@ def parse_channel_weights(spec: str) -> Dict[str, float]:
     return weights
 
 
+def is_disabled(value) -> bool:
+    """'' e 'none' significam AUSENTE, para que se possa desligar um default pela linha de comando.
+
+    Necessário desde que a geração/seleção condicional e o peso por canal viraram default: um
+    braço de experimento que queira o comportamento antigo precisa dizer isso explicitamente."""
+    return value is None or str(value).strip().lower() in ("", "none")
+
+
+def resolve_mean_wts(args):
+    """Resolve os pesos dos dois termos de casamento de média do TimeVAE.
+
+    Precedência: `--mean_time_wt`/`--mean_feat_wt` explícitos > `--mean_axis_wt` legado (aplicado
+    aos dois) > default da referência (só o termo de feature ativo). O termo de tempo é o que a
+    implementação de referência deixa comentado: uma reconstrução achatada no nível certo o
+    satisfaz, então ele compete com a fidelidade dos picos.
+
+    Compartilhado pelo `eval_timevae.py` (gerador) e pelo `app-client.py` (VAE de seleção) — os
+    dois têm de resolver a precedência do MESMO jeito, ou o mesmo par de flags significaria
+    coisas diferentes nos dois caminhos."""
+    time_wt = getattr(args, "mean_time_wt", None)
+    feat_wt = getattr(args, "mean_feat_wt", None)
+    axis_wt = getattr(args, "mean_axis_wt", None)
+    if time_wt is None and feat_wt is None and axis_wt is not None:
+        return axis_wt, axis_wt
+    return (0.0 if time_wt is None else time_wt), (1.0 if feat_wt is None else feat_wt)
+
+
 def parse_custom_seas(spec: str) -> Optional[List[Tuple[int, int]]]:
     """Converte "24x4" ou "24x4,7x96" em [(24, 4)] / [(24, 4), (7, 96)].
 

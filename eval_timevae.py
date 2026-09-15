@@ -23,7 +23,8 @@ from torch.utils.data import DataLoader, TensorDataset
 from src.client_learning import ClientLearning
 from src.data import LocalFileDataset
 from src.utils.functions import (get_model, inverse_transform_test, mkdir_if_not_exists,
-                                 parse_channel_weights, parse_custom_seas, seed_all)
+                                 is_disabled, parse_channel_weights, parse_custom_seas,
+                                 resolve_mean_wts, seed_all)
 from src.utils.gpu_lock import GPULock
 from src.utils.logger import log
 from src.utils.process_executor import ProcessExecutor
@@ -32,20 +33,6 @@ from src.utils.process_executor import ProcessExecutor
 def make_loader(X, y, batch_size, shuffle, num_workers):
     return DataLoader(TensorDataset(X, y), batch_size=batch_size, shuffle=shuffle,
                       num_workers=num_workers, pin_memory=True)
-
-
-def resolve_mean_wts(args):
-    """Resolve os pesos dos dois termos de casamento de média.
-
-    Precedência: `--mean_time_wt`/`--mean_feat_wt` explícitos > `--mean_axis_wt` legado (aplicado
-    aos dois) > default da referência (só o termo de feature ativo). O termo de tempo é o que a
-    implementação de referência deixa comentado: uma reconstrução achatada no nível certo o
-    satisfaz, então ele compete com a fidelidade dos picos."""
-    if args.mean_time_wt is None and args.mean_feat_wt is None and args.mean_axis_wt is not None:
-        return args.mean_axis_wt, args.mean_axis_wt
-    time_wt = 0.0 if args.mean_time_wt is None else args.mean_time_wt
-    feat_wt = 1.0 if args.mean_feat_wt is None else args.mean_feat_wt
-    return time_wt, feat_wt
 
 
 def gen_kwargs(args, cl):
@@ -360,14 +347,6 @@ def build_parser():
     return parser
 
 
-def _disabled(value):
-    """'' e 'none' significam AUSENTE, para que se possa desligar um default pela linha de comando.
-
-    Necessário desde que a geração condicional e o peso por canal viraram default: um braço de
-    experimento que queira o comportamento antigo precisa dizer isso explicitamente."""
-    return value is None or str(value).strip().lower() in ("", "none")
-
-
 def parse_args(argv=None):
     """Parseia e aplica as derivações que `main()` faz antes de tocar em qualquer modelo."""
     args = build_parser().parse_args(argv)
@@ -375,8 +354,8 @@ def parse_args(argv=None):
     # `ClientLearning` (e o TimeVAE de seleção, via app-client.py) lê o atributo `custom_seats`;
     # aqui ele vem parseado da string 'NxL' de `--custom_seas`.
     args.custom_seats = parse_custom_seas(args.custom_seas)
-    args.channel_wt = None if _disabled(args.channel_wt) else args.channel_wt
-    args.gen_channels = (None if _disabled(args.gen_channels)
+    args.channel_wt = None if is_disabled(args.channel_wt) else args.channel_wt
+    args.gen_channels = (None if is_disabled(args.gen_channels)
                          else [c.strip() for c in args.gen_channels.split(",") if c.strip()])
     return args
 
