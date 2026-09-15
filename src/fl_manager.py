@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 import numpy as np
 import torch as T
@@ -6,7 +7,7 @@ import pickle
 import optuna
 import wandb
 from collections import defaultdict
-from logging import INFO, WARNING
+from logging import INFO, WARNING, ERROR
 from typing import List, Dict, Tuple
 from collections import OrderedDict
 from src.utils.functions import mkdir_if_not_exists, get_model, seed_all
@@ -74,6 +75,8 @@ class FLServerState:
             log(WARNING, f"Blockchain ledger disabled: client updates will not be hashed or checked for duplicate/replay contributions")
         self.client_studies = {}
         self.client_active_trials = {}
+        # Quantas entradas de selection_log ja foram para o .jsonl (escrita incremental).
+        self._selection_log_written = 0
 
         self.history = defaultdict(list)
         self.history["seed"] = self.seed
@@ -289,10 +292,12 @@ class FLServerState:
                 log(INFO, f"Simulation testing saved on etc/fl/results/{self.model_name}/global_model_cids_tests.pkl")
 
     def receive_metrics(self, client_id, metrics):
-        if metrics["latent_space"] is not None:
-            latent_space = metrics.pop("latent_space")
-            if client_id in self.registered_clients:
-                self.registered_clients[client_id]["latent_space"] = latent_space
+        # `pop` incondicional: com indexacao dura, um cliente que nao mandasse a chave derrubava
+        # o servidor com KeyError; e quando o valor era None a chave NAO era removida, entao o
+        # None vazava para `evaluations_received` e para a linha de log das metricas.
+        latent_space = metrics.pop("latent_space", None)
+        if latent_space is not None and client_id in self.registered_clients:
+            self.registered_clients[client_id]["latent_space"] = latent_space
 
         if client_id not in self.evaluations_received:
             self.evaluations_received[client_id] = metrics
@@ -303,6 +308,8 @@ class FLServerState:
             self._log_and_save_evaluation_procedure()
             if self.phase == "INITIAL_EVAL":
                 log(INFO, "Initial evaluation completed. Turning to TRAIN")
+                # Antes de selecionar: o despejo tem de refletir exatamente o que a selecao viu.
+                self._dump_client_latents()
                 self._start_training_phase()
                 self.evaluations_received = {}
             elif self.phase == "GLOBAL_EVAL":
@@ -415,6 +422,50 @@ class FLServerState:
         # Limpa a lista
         self.pending_messages = []
 
+    def _dump_client_latents(self):
+        """Despeja as assinaturas latentes recebidas, uma vez, ao fim do INITIAL_EVAL.
+
+        Os latentes sao calculados UMA unica vez (no INITIAL_EVAL) e vivem so na memoria do
+        servidor: sem este despejo, o clustering de uma simulacao nao e reproduzivel depois, e
+        nao da para reanalisar a selecao offline sem reexecutar tudo."""
+        latents = {cid: v["latent_space"] for cid, v in self.registered_clients.items()
+                   if isinstance(v, dict) and "latent_space" in v}
+        if not latents:
+            return
+        mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/')
+        path = f'etc/fl/logs/{self.model_name}/client_latents.pkl'
+        try:
+            with open(path, "wb") as f:
+                pickle.dump({"seed": self.seed,
+                             "strategy": repr(self.selection_strategy),
+                             "latents": latents}, f)
+            log(INFO, f"Client latent signatures saved on {path} ({len(latents)} clients)")
+        except Exception as e:
+            log(ERROR, f"Failed to dump client latents: {e}")
+
+    def _append_selection_log(self):
+        """Persiste em JSON Lines as entradas novas do `selection_log` da estrategia.
+
+        Incremental, como o ledger da blockchain: uma linha por chamada de `select()`, com a
+        metrica vencedora, o custo, a janela semanal e os rotulos de cluster por cliente.
+        Devolve as entradas novas."""
+        entries = getattr(self.selection_strategy, "selection_log", None)
+        if not entries:
+            return []
+        new_entries = entries[self._selection_log_written:]
+        self._selection_log_written = len(entries)
+        if not new_entries:
+            return []
+        mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/')
+        path = f'etc/fl/logs/{self.model_name}/selection_log.jsonl'
+        try:
+            with open(path, 'a') as f:
+                for entry in new_entries:
+                    f.write(json.dumps({**entry, "fl_round": self.current_round}) + "\n")
+        except Exception as e:
+            log(ERROR, f"Failed to append selection log: {e}")
+        return new_entries
+
     def _start_training_phase(self):
         """Sorteia os clientes que vão participar desta rodada de treino."""
         self.selected_clients = set(
@@ -429,7 +480,16 @@ class FLServerState:
 
         selection_log = {"server/round": self.current_round}
 
-        self.history["client_selection"].append({"round": self.current_round, "clients": list(self.selected_clients)})
+        new_entries = self._append_selection_log()
+        last = new_entries[-1] if new_entries else None
+        if last is not None and last.get("metric") is not None:
+            log(INFO, f"Selecao da rodada {self.current_round}: janela={last['week_key']}, "
+                      f"metrica={last['metric']}, custo normalizado={last['normalized_cost']:.4f}")
+        elif last is not None and last.get("fallback") is not None:
+            log(WARNING, f"Selecao da rodada {self.current_round} caiu em fallback: {last['fallback']}")
+        self.history["client_selection"].append({"round": self.current_round,
+                                                 "clients": list(self.selected_clients),
+                                                 "selection": last})
         for cid in self.registered_clients.keys():
             selection_log[f"selection/client_{cid}"] = 1 if cid in self.selected_clients else 0
 
