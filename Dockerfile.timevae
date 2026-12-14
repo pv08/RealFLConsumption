@@ -1,25 +1,31 @@
 # Imagem para a avaliação generativa do TimeVAE (eval_timevae.py, TSTR/TRTS).
-# Separada da imagem da simulação FL (Dockerfile) porque só esta precisa do
-# CUBLAS_WORKSPACE_CONFIG embutido — ver abaixo.
-FROM pytorch/pytorch:2.0.1-cuda11.7-cudnn8-runtime
+#
+# As linhas até o `pip install` são IDÊNTICAS às do Dockerfile (simulação FL), de propósito:
+# as duas imagens reaproveitam a mesma camada de ~7 GB. Por isso os ENV específicos desta
+# imagem ficam DEPOIS do pip — um ENV antes dele mudaria a chave de cache e duplicaria a camada.
+# Sobre a base enxuta (python:3.10-slim), ver o comentário no Dockerfile.
+FROM python:3.10-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-
-# seed_all() chama torch.use_deterministic_algorithms(True). Em CUDA >= 10.2 isso exige esta
-# variável, senão o backward do TimeVAE aborta com RuntimeError já na primeira época. Fica no
-# ENV da imagem para não depender de quem sobe o container lembrar de exportá-la.
-ENV CUBLAS_WORKSPACE_CONFIG=:4096:8
-
-# Estabilidade de memória em GPU (mesmos valores usados pelos serviços de cliente da simulação FL).
-ENV PYTORCH_ALLOC_CONF=expandable_segments:True
-ENV OMP_NUM_THREADS=1
-ENV MALLOC_ARENA_MAX=2
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt --no-cache-dir
+RUN pip install -r requirements.txt
+
+# seed_all() chama torch.use_deterministic_algorithms(True). Em CUDA >= 10.2 isso exige esta
+# variável, senão o backward do TimeVAE aborta com RuntimeError já na primeira época. Fica no
+# ENV da imagem para não depender de quem sobe o container lembrar de exportá-la.
+# Estabilidade de memória em GPU: mesmos valores usados pelos serviços de cliente da simulação FL.
+ENV CUBLAS_WORKSPACE_CONFIG=:4096:8 \
+    PYTORCH_ALLOC_CONF=expandable_segments:True \
+    OMP_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2
 
 COPY . .
 
