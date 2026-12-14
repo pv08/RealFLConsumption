@@ -124,7 +124,7 @@ def is_disabled(value) -> bool:
     """'' e 'none' significam AUSENTE, para que se possa desligar um default pela linha de comando.
 
     Necessário desde que a geração/seleção condicional e o peso por canal viraram default: um
-    braço de experimento que queira o comportamento antigo precisa dizer isso explicitamente."""
+    experimento que queira o comportamento antigo precisa dizer isso explicitamente."""
     return value is None or str(value).strip().lower() in ("", "none")
 
 

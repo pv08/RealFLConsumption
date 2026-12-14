@@ -40,14 +40,14 @@ add_code("""def carregar_resultados():
     frames = []
     
     # Lendo Baseline
-    baseline_files = glob.glob("etc_baseline/TimeVAE/austin/results/*/*_BASELINE_BASELINE_metrics_*.csv")
+    baseline_files = glob.glob("etc_baseline/TimeVAE/austin/results/*/*_BASELINE_metrics.csv")
     for f in baseline_files:
         df = pd.read_csv(f)
         df['Metodologia'] = 'Baseline'
         frames.append(df)
         
     # Lendo TimeVAE (TSTR)
-    tstr_files = glob.glob("etc_timevae/TimeVAE/austin/results/*/*_TSTR_A6_metrics_*.csv")
+    tstr_files = glob.glob("etc_timevae/TimeVAE/austin/results/*/*_TSTR_metrics_*.csv")
     for f in tstr_files:
         df = pd.read_csv(f)
         df['Metodologia'] = 'TimeVAE (TSTR)'

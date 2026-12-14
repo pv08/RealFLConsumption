@@ -86,7 +86,7 @@ class ClientLearning:
 
         O nome antigo codificava só `latent_dim`, então trocar épocas, arquitetura ou forma da
         loss recarregava o checkpoint velho em silêncio (ou estourava no `load_state_dict`).
-        Mesmo remédio do lado generativo, ver `_gen_config_hash`."""
+        Ver `_gen_config_hash`."""
         cfg = {"latent_dim": latent_dim, "epochs": epochs, "lr": lr, "beta": beta,
                "kl_anneal_frac": kl_anneal_frac, "reconstruction_wt": reconstruction_wt,
                "hidden_dims": list(self.args.hidden_dims), "trend_poly": self.args.trend_poly,
@@ -479,11 +479,11 @@ class ClientLearning:
         return tr, val
 
     def _gen_config_hash(self, cfg: dict) -> str:
-        """Hash curto de tudo que muda os PESOS resultantes do gerador.
+        """Hash curto de tudo que muda os PESOS resultantes de um VAE.
 
-        O nome do checkpoint codificava só `latent_dim`, então um gerador treinado com outra loss
-        ou outra arquitetura era recarregado do cache silenciosamente (ou estourava no
-        `load_state_dict`). Com o hash no nome, cada configuração tem o seu arquivo."""
+        Hoje só o VAE de SELEÇÃO o usa no nome do checkpoint (o `pretrain_selection_vae.py`
+        depende disso para gravar exatamente o arquivo que a simulação procura). O gerador
+        dispensou o hash: o nome é fixo e a verificação é feita contra o `-config.json`."""
         blob = json.dumps(cfg, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:8]
 
@@ -499,8 +499,12 @@ class ClientLearning:
         janelas costuradas do split. Hiperparâmetros generativos (lr/beta/kl_anneal_frac/
         reconstruction_wt/hidden_dims/batch_size) e forma da loss (mean_axis_wt/mean_time_wt/
         mean_feat_wt/var_wt/grad_wt/channel_wt) configuráveis. `tag` distingue famílias de
-        checkpoint (ex.: '-opt'); o hash de configuração distingue o resto. `cache=False` treina
-        sem ler/gravar; `force=True` retreina."""
+        checkpoint (ex.: '-opt'). `cache=False` treina sem ler/gravar; `force=True` retreina.
+
+        Checkpoint: `<cid>-gen-<split><tag>[-h<dias>]-ld<d>.pth`. O nome NÃO identifica a
+        configuração inteira — quem garante que o cache corresponde ao pedido é o
+        `<stem>-config.json` gravado ao lado: só se carrega o checkpoint quando ele bate com o
+        `cfg` atual; senão o gerador é retreinado e o arquivo, sobrescrito."""
         gen = self._build_generative_vae(latent_dim, hidden_dims)
         mkdir_if_not_exists(f'etc/TimeVAE/{self.args.loc}/ckpt/')
         mkdir_if_not_exists(f'etc/TimeVAE/{self.args.loc}/logs/')
@@ -518,28 +522,37 @@ class ClientLearning:
                "window_stride": getattr(self.args, "window_stride", 1),
                "align_to_day": getattr(self.args, "align_to_day", False),
                "gen_val_shuffle": getattr(self.args, "gen_val_shuffle", True),
-               # A seed entra no hash porque muda os pesos resultantes (init, ordem dos batches,
-               # split de validação). Sem ela, rodar o mesmo braço com sementes diferentes
-               # recarregaria o checkpoint da primeira e as réplicas sairiam idênticas.
+               # A seed muda os pesos resultantes (init, ordem dos batches, split de validação).
                "seed": self.args.seed}
-        # As chaves da geração condicional só entram QUANDO ela está ligada: acrescentá-las
-        # sempre (ainda que como None) mudaria o hash de toda configuração não-condicional e
-        # invalidaria os checkpoints dos braços A0-A5 já treinados.
         if gen_idx is not None:
             cfg["gen_channels"] = gen_idx
             cfg["cond_dim"] = getattr(self.args, "cond_dim", 32)
-        # Mesma regra: a chave só entra quando o bloco reservado existe, para não invalidar os
-        # checkpoints dos braços treinados sem ele.
-        if getattr(self.args, "gen_holdout_days", 0):
-            cfg["gen_holdout_days"] = self.args.gen_holdout_days
-        cond_tag = "-cond" if gen_idx is not None else ""
-        stem = f'{self.cid}-gen-{split}{tag}{cond_tag}-ld{latent_dim}-{self._gen_config_hash(cfg)}'
+        holdout_days = getattr(self.args, "gen_holdout_days", 0) or 0
+        if holdout_days:
+            cfg["gen_holdout_days"] = holdout_days
+        # O bloco reservado entra no NOME (e não só no config) porque treinar com e sem ele são
+        # dois geradores que convivem: sem o sufixo, alternar os dois modos retreinaria sempre.
+        holdout_tag = f"-h{holdout_days}" if holdout_days else ""
+        stem = f'{self.cid}-gen-{split}{tag}{holdout_tag}-ld{latent_dim}'
         ckpt = f'etc/TimeVAE/{self.args.loc}/ckpt/{stem}.pth'
+        cfg_path = f'etc/TimeVAE/{self.args.loc}/logs/{stem}-config.json'
 
         if cache and not force and os.path.exists(ckpt):
-            log(INFO, f"{self.cid}'s generative TimeVAE ({split}{tag}) found at {ckpt}. Loading state dict")
-            gen.load_state_dict(T.load(ckpt, map_location=self.args.device))
-            return gen
+            # O round-trip por JSON normaliza tipos (tuplas, numpy) do mesmo jeito que a gravação.
+            wanted = json.loads(json.dumps(cfg, default=str))
+            stored = None
+            if os.path.exists(cfg_path):
+                with open(cfg_path) as f:
+                    stored = json.load(f)
+            if stored == wanted:
+                log(INFO, f"{self.cid}'s generative TimeVAE ({split}{tag}) found at {ckpt}. Loading state dict")
+                gen.load_state_dict(T.load(ckpt, map_location=self.args.device))
+                return gen
+            diff = sorted(k for k in set(wanted) | set(stored or {})
+                          if (stored or {}).get(k) != wanted.get(k))
+            log(INFO, f"{self.cid}: cached generator {ckpt} was trained with a different config "
+                      f"(differs in: {diff if stored is not None else 'no config.json found'}); "
+                      f"retraining and overwriting it")
 
         # Fallback OPT-IN para o nome antigo (só latent_dim), para reaproveitar geradores treinados
         # antes do hash existir. É opt-in de propósito: se fosse automático, um checkpoint legado
@@ -566,7 +579,7 @@ class ClientLearning:
             T.save(gen.state_dict(), ckpt)
             with open(f'etc/TimeVAE/{self.args.loc}/logs/{stem}-train_val.pkl', "wb") as f:
                 pickle.dump(train_val_log, f)
-            with open(f'etc/TimeVAE/{self.args.loc}/logs/{stem}-config.json', "w") as f:
+            with open(cfg_path, "w") as f:
                 json.dump(cfg, f, indent=2, default=str)
             log(INFO, f"Generative TimeVAE saved on {ckpt}")
         return gen
@@ -586,7 +599,7 @@ class ClientLearning:
         Gerador condicional: `context` (janelas reais, (N, seq_len, feat)) é obrigatório — cada
         amostra recebe o clima/calendário de uma janela real e o decoder produz os canais
         endógenos coerentes com ele; a janela devolvida é o contexto com esses canais
-        sobrescritos. Assim `X_syn` tem os mesmos `feat_dim` canais dos braços não-condicionais,
+        sobrescritos. Assim `X_syn` tem os mesmos `feat_dim` canais do gerador não-condicional,
         e as features exógenas continuam correlacionadas com o alvo."""
         gen.eval(); gen.to(self.args.device)
         conditional = getattr(gen, "conditional", False)

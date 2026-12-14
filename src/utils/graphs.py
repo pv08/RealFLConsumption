@@ -274,25 +274,19 @@ def _tsne_real_indices(n_windows: int, seq_len: int, max_samples: int, min_point
     return np.arange(0, n_windows, coverage_stride)[:max_samples], True
 
 
-def plot_tsne(cl, gen, latent_dim: int, split: str = "test", label: str = "gerado (prior)",
-              channel: Optional[str] = "consumption", max_samples: int = 1000,
-              perplexity: int = 40, out_path: Optional[str] = None, title: Optional[str] = None,
-              seed: int = 42) -> Optional[str]:
-    """t-SNE das janelas reais vs amostras do prior — o diagnóstico padrão do TimeVAE.
+def _projection_inputs(cl, gen, latent_dim: int, split: str, channel: Optional[str],
+                       max_samples: int, seed: int):
+    """Pontos reais e do prior, já achatados, para os gráficos de projeção (t-SNE e PCA).
 
-    Responde o que os painéis de curva não respondem: se as amostras do prior cobrem a mesma
-    variedade que os dados reais, ou se caem numa região à parte. Portado de `visualize.py` da
-    implementação de referência (`visualize_and_save_tsne`), com duas diferenças: a referência
-    reduz cada janela pela média sobre os canais, o que com 44 canais dilui justamente o canal
-    de interesse (aqui `channel="consumption"` é o default; passe `channel=None` para reproduzir
-    a média), e as janelas reais são amostradas por `_tsne_real_indices` em vez de virem da
-    cabeça da série.
-    """
-    from sklearn.manifold import TSNE
+    As janelas reais são amostradas por `_tsne_real_indices` e o prior recebe o mesmo número de
+    amostras (com o contexto exógeno tirado das janelas reais). Cada janela vira um vetor de
+    `seq_len` valores: um canal em kW, ou a média sobre os canais (`channel=None`, a forma da
+    referência). t-SNE e PCA chamam esta função com os mesmos argumentos, então os dois
+    gráficos de uma execução mostram exatamente os mesmos pontos.
 
+    Retorna `(real, prior, overlapping)`, ou `None` se o split não tem janelas."""
     W, cons_idx = cl.build_generative_windows(split)
     if len(W) == 0:
-        log(INFO, f"{cl.cid}: split '{split}' has no generative windows; skipping t-SNE")
         return None
 
     # `W` é contíguo (stride 1) quando a janela i+1 é a i deslocada de um passo; se veio
@@ -311,7 +305,43 @@ def plot_tsne(cl, gen, latent_dim: int, split: str = "test", label: str = "gerad
             sel[:, :, cl.channel_index(channel)] if channel else sel.mean(axis=2))
         return to_kw(arr, cl.y_scaler) if channel else arr
 
-    combined = np.vstack([_flatten(W, real_idx), _flatten(prior, np.arange(n))])
+    return _flatten(W, real_idx), _flatten(prior, np.arange(n)), overlapping
+
+
+def _save_projection(cl, fig, out_path: str, kind: str) -> str:
+    outdir = os.path.dirname(out_path)
+    if outdir:
+        mkdir_if_not_exists(outdir)
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    log(INFO, f"{cl.cid}: {kind} plot saved to {out_path}")
+    return out_path
+
+
+def plot_tsne(cl, gen, latent_dim: int, split: str = "test", label: str = "gerado (prior)",
+              channel: Optional[str] = "consumption", max_samples: int = 1000,
+              perplexity: int = 40, out_path: Optional[str] = None, title: Optional[str] = None,
+              seed: int = 42) -> Optional[str]:
+    """t-SNE das janelas reais vs amostras do prior — o diagnóstico padrão do TimeVAE.
+
+    Responde o que os painéis de curva não respondem: se as amostras do prior cobrem a mesma
+    variedade que os dados reais, ou se caem numa região à parte. Portado de `visualize.py` da
+    implementação de referência (`visualize_and_save_tsne`), com duas diferenças: a referência
+    reduz cada janela pela média sobre os canais, o que com 44 canais dilui justamente o canal
+    de interesse (aqui `channel="consumption"` é o default; passe `channel=None` para reproduzir
+    a média), e as janelas reais são amostradas por `_tsne_real_indices` em vez de virem da
+    cabeça da série.
+    """
+    from sklearn.manifold import TSNE
+
+    inputs = _projection_inputs(cl, gen, latent_dim, split, channel, max_samples, seed)
+    if inputs is None:
+        log(INFO, f"{cl.cid}: split '{split}' has no generative windows; skipping t-SNE")
+        return None
+    real, prior, overlapping = inputs
+    n = len(real)
+
+    combined = np.vstack([real, prior])
     # perplexity precisa ser menor que o nº de amostras de cada grupo
     perplexity = max(5, min(perplexity, (len(combined) - 1) // 3))
     emb = TSNE(n_components=2, perplexity=perplexity, random_state=seed).fit_transform(combined)
@@ -328,13 +358,51 @@ def plot_tsne(cl, gen, latent_dim: int, split: str = "test", label: str = "gerad
 
     suffix = channel or "meanchannels"
     out_path = out_path or f'etc/TimeVAE/{cl.args.loc}/results/plots/{cl.cid}_tsne_{split}_{suffix}.png'
-    outdir = os.path.dirname(out_path)
-    if outdir:
-        mkdir_if_not_exists(outdir)
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-    log(INFO, f"{cl.cid}: t-SNE plot saved to {out_path}")
-    return out_path
+    return _save_projection(cl, fig, out_path, "t-SNE")
+
+
+def plot_pca(cl, gen, latent_dim: int, split: str = "test", label: str = "gerado (prior)",
+             channel: Optional[str] = "consumption", max_samples: int = 1000,
+             out_path: Optional[str] = None, title: Optional[str] = None,
+             seed: int = 42) -> Optional[str]:
+    """PCA das janelas reais vs amostras do prior, com os mesmos pontos do `plot_tsne`.
+
+    O PCA é AJUSTADO SÓ NAS JANELAS REAIS e o prior é projetado nesse espaço (a convenção do
+    TimeGAN e afins). Assim os eixos são as direções de maior variância do dado real, e o
+    gráfico responde se o prior varia ao longo delas na mesma escala. Ajustar no conjunto
+    combinado deixaria o próprio sintético definir os eixos. Diferente do t-SNE, o PCA é linear
+    e preserva distâncias globais: um prior deslocado ou encolhido aparece como tal, em vez de
+    virar um aglomerado à parte. A variância explicada pelos dois componentes (no real) fica
+    nos rótulos dos eixos.
+    """
+    from sklearn.decomposition import PCA
+
+    inputs = _projection_inputs(cl, gen, latent_dim, split, channel, max_samples, seed)
+    if inputs is None:
+        log(INFO, f"{cl.cid}: split '{split}' has no generative windows; skipping PCA")
+        return None
+    real, prior, overlapping = inputs
+    n = len(real)
+
+    pca = PCA(n_components=2, random_state=seed).fit(real)
+    emb_real, emb_prior = pca.transform(real), pca.transform(prior)
+    var = pca.explained_variance_ratio_
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.scatter(emb_real[:, 0], emb_real[:, 1], s=28, alpha=.5, color=COLOR_REAL, label=f"real ({split})")
+    ax.scatter(emb_prior[:, 0], emb_prior[:, 1], s=28, alpha=.5, color=COLOR_B, label=label)
+    ax.set_xlabel(f"PC1 ({100 * var[0]:.1f}% da variância real)")
+    ax.set_ylabel(f"PC2 ({100 * var[1]:.1f}% da variância real)")
+    scope = f"canal {channel}" if channel else "média dos canais"
+    sampling = "janelas sobrepostas" if overlapping else "sem sobreposição"
+    ax.set_title(title or f"PCA (ajustado no real) — cliente {cl.cid} ({cl.args.loc}), {split}, {scope}\n"
+                          f"n={n} por grupo, {sampling}", fontsize=11)
+    ax.legend(loc="best", fontsize=9)
+    fig.tight_layout()
+
+    suffix = channel or "meanchannels"
+    out_path = out_path or f'etc/TimeVAE/{cl.args.loc}/results/plots/{cl.cid}_pca_{split}_{suffix}.png'
+    return _save_projection(cl, fig, out_path, "PCA")
 
 
 def plot_baseline_vs_opt(cl, gen_base, gen_opt, latent_dim_base: int, latent_dim_opt: int,

@@ -4,14 +4,15 @@
 # um modelo de cada vez. Espelha o run_all_models.sh, que faz o mesmo para a simulacao FL.
 #
 #   bash run_all_timevae.sh -loc austin -gpu_slots 3
+#   bash run_all_timevae.sh -loc austin -gpu_slots 3 -mode baseline   # real -> real, sem gerador
 #
 # Cada modelo gera o seu docker-compose (generate_timevae_experiments.py) e sobe todos os
-# clientes juntos; quem limita a GPU e o GPULock, via -gpu_slots.
+# clientes juntos; quem limita a GPU e o GPULock, via -gpu_slots. O gerador e sempre o
+# mesmo (geracao condicional; as variantes antigas estao no historico do git, ver CLAUDE.md).
 
 TARGET_LOC=""
 MODELS=(rnn lstm gru)
-ARMS=(A6)
-SEEDS=(0)
+SEED=0
 GPU_SLOTS=1
 TIMEVAE_EPOCHS=200
 R_EPOCHS=20
@@ -21,6 +22,7 @@ NOTIFY=false
 MODE="both"
 R_BATCH_SIZE=""
 BATCH_SIZE=""
+LATENT_DIM=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -37,21 +39,9 @@ while [[ $# -gt 0 ]]; do
                 shift
             done
             ;;
-        --arms|-arms)
-            shift
-            ARMS=()
-            while [[ $# -gt 0 && "$1" != -* ]]; do
-                ARMS+=("$1")
-                shift
-            done
-            ;;
-        --seeds|-seeds)
-            shift
-            SEEDS=()
-            while [[ $# -gt 0 && "$1" != -* ]]; do
-                SEEDS+=("$1")
-                shift
-            done
+        --seed|-seed)
+            SEED="$2"
+            shift 2
             ;;
         --gpu_slots|-gpu_slots)
             GPU_SLOTS="$2"
@@ -89,6 +79,10 @@ while [[ $# -gt 0 ]]; do
             BATCH_SIZE="$2"
             shift 2
             ;;
+        --latent_dim|-latent_dim)
+            LATENT_DIM="$2"
+            shift 2
+            ;;
         *)
             echo "[!] - Unknown argument: $1"
             exit 1
@@ -112,8 +106,9 @@ notify() {
 
 if [[ -z "$TARGET_LOC" ]]; then
     echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [-models rnn lstm gru]"
-    echo "            [-arms A6] [-seeds 0] [-gpu_slots <n>] [-timevae_epochs <n>] [-r_epochs <n>]"
-    echo "            [-gen_holdout_days <n>] [-no_plots] [-notify]"
+    echo "            [-mode both|TSTR|TRTS|baseline] [-seed 0] [-gpu_slots <n>] [-timevae_epochs <n>]"
+    echo "            [-r_epochs <n>] [-r_batch_size <n>] [-batch_size <n>] [-latent_dim <n>] [-gen_holdout_days <n>]"
+    echo "            [-no_plots] [-notify]"
     exit 1
 fi
 
@@ -126,8 +121,8 @@ case "$TARGET_LOC" in
 esac
 
 echo "[!] - Target location: $TARGET_LOC"
-echo "[!] - Models: ${MODELS[*]} | Arms: ${ARMS[*]} | Seeds: ${SEEDS[*]}"
-echo "[!] - GPU slots: $GPU_SLOTS | TimeVAE epochs: $TIMEVAE_EPOCHS | Regressor epochs: $R_EPOCHS"
+echo "[!] - Models: ${MODELS[*]} | Mode: $MODE | Seed: $SEED"
+echo "[!] - GPU slots: $GPU_SLOTS | TimeVAE epochs: $TIMEVAE_EPOCHS | Regressor epochs: $R_EPOCHS | latent_dim: ${LATENT_DIM:-default}"
 
 TOTAL=${#MODELS[@]}
 RESULTS=()
@@ -146,6 +141,11 @@ fi
 BATCH_SIZE_ARG=""
 if [[ -n "$BATCH_SIZE" ]]; then
     BATCH_SIZE_ARG="--batch_size $BATCH_SIZE"
+fi
+# Omitido = default do eval_timevae.py (8). O ld entra no nome dos CSVs e PNGs.
+LATENT_DIM_ARG=""
+if [[ -n "$LATENT_DIM" ]]; then
+    LATENT_DIM_ARG="--latent_dim $LATENT_DIM"
 fi
 
 # Safety net: if the script gets interrupted mid-run, still tear down
@@ -167,10 +167,10 @@ for i in "${!MODELS[@]}"; do
     echo "[$CURRENT/$TOTAL] - Generating TimeVAE experiments for model=${MODEL} loc=${TARGET_LOC}"
 
     python generate_timevae_experiments.py --loc "$TARGET_LOC" --model_name "$MODEL" \
-        --arms "${ARMS[@]}" --seeds "${SEEDS[@]}" --gpu_slots "$GPU_SLOTS" \
+        --seed "$SEED" --gpu_slots "$GPU_SLOTS" \
         --timevae_epochs "$TIMEVAE_EPOCHS" --r_epochs "$R_EPOCHS" \
         --mode "$MODE" \
-        --out "$COMPOSE_FILE" $HOLDOUT_ARG $PLOTS_ARG $R_BATCH_SIZE_ARG $BATCH_SIZE_ARG
+        --out "$COMPOSE_FILE" $HOLDOUT_ARG $PLOTS_ARG $R_BATCH_SIZE_ARG $BATCH_SIZE_ARG $LATENT_DIM_ARG
 
     if [[ ! -f "$COMPOSE_FILE" ]]; then
         echo "[!] - Expected compose file ${COMPOSE_FILE} was not generated. Skipping..."

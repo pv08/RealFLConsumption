@@ -100,9 +100,9 @@ def main():
     parser.add_argument("--patience", type=int, default=50)
 
     # 4. TimeVAE model args (assinatura latente usada pela selecao de clientes).
-    #    Os defaults sao o regime que funcionou no lado generativo (braco A6): condicional nos
-    #    canais endogenos, peso por canal e arquitetura da referencia. Cada eixo se desliga
-    #    explicitamente ('none' / --mean_axis_wt), para que um braco possa pedir o regime antigo.
+    #    Os defaults sao o regime que funcionou no lado generativo: condicional nos canais
+    #    endogenos, peso por canal e arquitetura da referencia. Cada eixo se desliga
+    #    explicitamente ('none' / --mean_axis_wt), para que se possa pedir o regime antigo.
     parser.add_argument("--latent_dim", type=int, default=8,
                         help="Dimensao do espaco latente. E O ESPACO DO CLUSTERING: tem de ser "
                              "IDENTICA em todos os clientes da simulacao.")

@@ -74,28 +74,66 @@ def evaluate_model(cl, model, loader):
     return scaled, inverted
 
 
-def save_results(args, mode, model_cls, scaled, inverted, runtime_mins=None):
+def run_suffix(args):
+    """Sufixo dos arquivos de saída (CSV e PNG), derivado da própria execução: `_opt` quando o
+    gerador veio da HPO e `_h<dias>` quando há bloco reservado. Sem nenhum dos dois, vazio.
+
+    Os dois mudam o gerador avaliado, então precisam separar os arquivos — senão uma execução
+    sobrescreveria a outra. O latent_dim é acrescentado por quem monta o nome."""
+    parts = []
+    if getattr(args, "_gen_tag", "") == "-opt":
+        parts.append("opt")
+    if args.gen_holdout_days > 0:
+        parts.append(f"h{args.gen_holdout_days}")
+    return "".join(f"_{p}" for p in parts)
+
+
+def generator_columns(args, n_synthetic):
+    """Config EFETIVA do gerador avaliado, como colunas do CSV.
+
+    Grava os valores que o treino de fato usou, não os brutos do argparse: os pesos de média vêm
+    de `resolve_mean_wts` (o argparse guarda None quando a flag não é passada, e o default da
+    referência só é aplicado na resolução) e `n_synthetic` é o nº de janelas efetivamente
+    amostradas (None no argparse significa "tantas quanto as reais do split"). Os hiperparâmetros
+    de otimização entram porque a HPO (`--optimize`) os sobrepõe — sem eles, um CSV `_opt` não
+    diria com que gerador foi obtido."""
+    mean_time_wt, mean_feat_wt = resolve_mean_wts(args)
+    return {"gen_holdout_days": args.gen_holdout_days,
+            "latent_dim": args.latent_dim, "n_synthetic": n_synthetic,
+            "timevae_epochs": args.timevae_epochs, "batch_size": args.batch_size,
+            "hidden_dims": str(args.hidden_dims),
+            "gen_lr": args.gen_lr, "beta": args.beta, "kl_anneal_frac": args.kl_anneal_frac,
+            "reconstruction_wt": args.reconstruction_wt, "channel_wt": args.channel_wt,
+            "mean_time_wt": mean_time_wt, "mean_feat_wt": mean_feat_wt,
+            "var_wt": args.var_wt, "grad_wt": args.grad_wt,
+            "gen_channels": ",".join(args.gen_channels) if args.gen_channels else None,
+            "cond_dim": args.cond_dim if args.gen_channels else None,
+            # Fixos (GENERATOR_FIXED): constantes hoje, mas fazem parte da config do checkpoint.
+            "trend_poly": args.trend_poly, "custom_seas": args.custom_seas,
+            "use_residual_conn": args.use_residual_conn,
+            "align_to_day": args.align_to_day, "window_stride": args.window_stride,
+            "gen_val_shuffle": args.gen_val_shuffle}
+
+
+def save_results(args, mode, model_cls, scaled, inverted, runtime_mins=None, n_synthetic=None):
     outdir = f'etc/TimeVAE/{args.loc}/results/{model_cls}'
     mkdir_if_not_exists(outdir)
-    # `run_tag` separa braços de experimento: sem ele todos escreveriam o mesmo arquivo e o
-    # último a rodar apagaria os anteriores.
-    suffix = f'_{args.run_tag}' if args.run_tag else ''
-    row = {"client": args.filter_bs, "mode": mode, "run_tag": args.run_tag, "arm": args.arm,
-           "seed": args.seed, "model": model_cls,
-           "latent_dim": args.latent_dim, "n_synthetic": args.n_synthetic,
-           "timevae_epochs": args.timevae_epochs, "r_epochs": args.r_epochs,
-           "channel_wt": args.channel_wt, "mean_time_wt": args.mean_time_wt, "mean_feat_wt": args.mean_feat_wt,
-           "mean_axis_wt": args.mean_axis_wt, "trend_poly": args.trend_poly, "custom_seas": args.custom_seas,
-           "align_to_day": args.align_to_day, "window_stride": args.window_stride,
-           "hidden_dims": str(args.hidden_dims), "batch_size": args.batch_size,
-           "gen_val_shuffle": args.gen_val_shuffle,
-           "gen_channels": ",".join(args.gen_channels) if args.gen_channels else None,
-           "cond_dim": args.cond_dim if args.gen_channels else None}
+    row = {"client": args.filter_bs, "mode": mode, "seed": args.seed, "model": model_cls,
+           "r_epochs": args.r_epochs, "r_batch_size": args.r_batch_size}
+    gen_cols = generator_columns(args, n_synthetic)
+    if mode == "BASELINE":
+        # Nenhum gerador foi treinado: preencher a config dele faria a linha parecer uma execução
+        # com gerador que não aconteceu. Todas as colunas do gerador ficam vazias, inclusive as fixas.
+        gen_cols = dict.fromkeys(gen_cols)
+    row.update(gen_cols)
     row.update({f"scaled_{k}": v for k, v in scaled.items()})
     row.update({f"inv_{k}": v for k, v in inverted.items()})
     if runtime_mins is not None:
         row["runtime_mins"] = runtime_mins
-    path = f'{outdir}/{args.filter_bs}_{mode}{suffix}_metrics_ld{args.latent_dim}.csv'
+    if mode == "BASELINE":
+        path = f'{outdir}/{args.filter_bs}_BASELINE_metrics.csv'
+    else:
+        path = f'{outdir}/{args.filter_bs}_{mode}{run_suffix(args)}_metrics_ld{args.latent_dim}.csv'
     pd.DataFrame([row]).to_csv(path, index=False)
     log(INFO, f"[{mode}] metrics saved to {path}")
     log(INFO, f"[{mode}] scaled={scaled}")
@@ -120,7 +158,8 @@ def run_tstr(cl, args):
     test_loader = DataLoader(test_ds, batch_size=args.r_batch_size, shuffle=False, num_workers=args.num_workers)
     scaled, inverted = evaluate_model(cl, model, test_loader)
     runtime_mins = (time.time() - start_time) / 60.0
-    save_results(args, "TSTR", type(model).__name__, scaled, inverted, runtime_mins=runtime_mins)
+    save_results(args, "TSTR", type(model).__name__, scaled, inverted, runtime_mins=runtime_mins,
+                 n_synthetic=len(X_syn))
 
 
 def run_trts(cl, args):
@@ -135,7 +174,8 @@ def run_trts(cl, args):
     syn_loader = make_loader(X_syn, y_syn, args.r_batch_size, False, args.num_workers)
     scaled, inverted = evaluate_model(cl, model, syn_loader)
     runtime_mins = (time.time() - start_time) / 60.0
-    save_results(args, "TRTS", type(model).__name__, scaled, inverted, runtime_mins=runtime_mins)
+    save_results(args, "TRTS", type(model).__name__, scaled, inverted, runtime_mins=runtime_mins,
+                 n_synthetic=len(X_syn))
 
 
 def run_baseline(cl, args):
@@ -155,13 +195,15 @@ def run_plots(cl, args, splits):
     """Gera os gráficos de diagnóstico do gerador para cada split avaliado.
 
     O gerador vem do cache (a avaliação acabou de treiná-lo com os mesmos hiperparâmetros, logo
-    o mesmo hash de configuração). Para cada split: t-SNE no canal do consumo e t-SNE na média
-    dos canais (a forma da referência), mais os painéis de curva/distribuição/perfil/janelas."""
-    from src.utils.graphs import plot_generator_comparison, plot_tsne
+    o mesmo `-config.json`). Para cada split: t-SNE e PCA no canal do consumo e na média dos
+    canais (a forma da referência), mais os painéis de curva/distribuição/perfil/janelas."""
+    from src.utils.graphs import plot_generator_comparison, plot_pca, plot_tsne
 
-    tag = getattr(args, "_gen_tag", "")
-    label = args.run_tag or ("otimizado" if tag == "-opt" else "gerador")
-    suffix = f'_{args.run_tag}' if args.run_tag else tag
+    label = "otimizado" if getattr(args, "_gen_tag", "") == "-opt" else "gerador"
+    if args.gen_holdout_days > 0:
+        label += f" (holdout {args.gen_holdout_days}d)"
+    # O latent_dim vai no nome (como no CSV) para rodadas com ld diferentes não se sobrescreverem.
+    suffix = f'{run_suffix(args)}_ld{args.latent_dim}'
     plots_dir = f'etc/TimeVAE/{args.loc}/results/plots'
     for split in splits:
         gen = cl.train_generative_timevae(latent_dim=args.latent_dim, epochs=args.timevae_epochs,
@@ -171,6 +213,10 @@ def run_plots(cl, args, splits):
             plot_tsne(cl, gen, args.latent_dim, split=split, label=f"{label} (prior)",
                       channel=channel, max_samples=args.tsne_max_samples, seed=args.seed,
                       out_path=f'{plots_dir}/{cl.cid}_tsne_{split}_{name}{suffix}.png')
+            # Mesmos pontos do t-SNE (mesma amostragem e semente), projetados por PCA.
+            plot_pca(cl, gen, args.latent_dim, split=split, label=f"{label} (prior)",
+                     channel=channel, max_samples=args.tsne_max_samples, seed=args.seed,
+                     out_path=f'{plots_dir}/{cl.cid}_pca_{split}_{name}{suffix}.png')
         # Painéis A-D comparando o gerador consigo mesmo não faz sentido; aqui o "A" é a
         # reconstrução e o "B" o prior do MESMO gerador, então passamos ele nos dois lugares.
         plot_generator_comparison(
@@ -234,12 +280,6 @@ def build_parser():
                         help="Intervalo (em épocas) das linhas de andamento do treino do TimeVAE. "
                              "Default: ~25 linhas por treino. A barra tqdm só aparece em terminal "
                              "interativo; fora dele (docker logs) valem estas linhas.")
-    parser.add_argument("--run_tag", type=str, default="",
-                        help="Identificador da execução (ex.: A1-s0). Entra no nome dos CSVs e dos "
-                             "gráficos; sem ele os braços sobrescrevem uns aos outros.")
-    parser.add_argument("--arm", type=str, default="",
-                        help="Nome do braço sem a semente (ex.: A1). Vira coluna no CSV, para agrupar "
-                             "as réplicas na hora de calcular média e desvio.")
 
     # Arbitragem da GPU entre execuções concorrentes (mesmo mecanismo dos clientes da simulação FL)
     parser.add_argument("--gpu_slots", type=int, default=0,
@@ -266,54 +306,34 @@ def build_parser():
     parser.add_argument("--timevae_epochs", type=int, default=50)
     parser.add_argument("--n_synthetic", type=int, default=None,
                         help="Nº de janelas sintéticas amostradas do prior (default = nº de janelas reais do split).")
-    # Os defaults abaixo são os do braço A6, o melhor medido no bloco contíguo reservado
-    # (ver CLAUDE.md). Para o comportamento anterior: --hidden_dims 128 256 512 --batch_size 256
-    # --channel_wt none --gen_channels none.
+    # Os eixos que já não variam deixaram de ser flags e estão fixos em GENERATOR_FIXED; os que
+    # restam abaixo são hiperparâmetros do gerador (e a HPO sobrepõe vários deles).
     parser.add_argument("--batch_size", type=int, default=16, help="Batch do treino do gerador (VAE).")
     parser.add_argument("--hidden_dims", type=int, nargs="+", default=[50, 100, 200],
                         help="Filtros do encoder/decoder. O default da referência é 50 100 200.")
-    parser.add_argument("--trend_poly", type=int, default=0,
-                        help="Grau do polinômio de tendência do decoder (0 = desligado).")
     parser.add_argument("--reconstruction_wt", type=float, default=3.0)
-    parser.add_argument("--use_residual_conn", action="store_true", default=True)
-    parser.add_argument("--custom_seas", type=str, default=None,
-                        help="Sazonalidade do decoder, 'NxL' separados por vírgula (ex.: '24x4' = "
-                             "24 estações de 4 passos). Só faz sentido com --align_to_day.")
-    # Janelas generativas
-    parser.add_argument("--window_stride", type=int, default=1,
-                        help="Passo entre janelas generativas: em passos de 15 min normalmente, "
-                             "ou em DIAS quando --align_to_day. 1 = todas.")
-    parser.add_argument("--align_to_day", action="store_true",
-                        help="Mantém só as janelas que começam em 00:00. Necessário para a "
-                             "sazonalidade (--custom_seas) ser interpretável; reduz ~96x o nº de janelas.")
-    parser.add_argument("--no_gen_val_shuffle", dest="gen_val_shuffle", action="store_false",
-                        help="Usa a cauda cronológica como validação do gerador em vez de embaralhar "
-                             "(a referência embaralha; embaralhar é o default).")
-    parser.set_defaults(gen_val_shuffle=True)
     # Geração condicional
     parser.add_argument("--gen_channels", type=str,
                         default="consumption,generation,leg1v,leg2v,prev_consumption,consumption_change",
                         help="Nomes de canais (separados por vírgula) que o gerador MODELA; os demais "
                              "(clima, calendário) passam a CONDICIONAR o decoder e são copiados de uma "
                              "janela real na amostragem. Precisa incluir 'consumption'. O default são os "
-                             "6 canais endógenos do medidor — os únicos que faz sentido gerar. Use "
-                             "'none' para um gerador incondicional sobre os 44 canais.")
+                             "6 canais endógenos do medidor — os únicos que faz sentido gerar. O gerador "
+                             "incondicional foi aposentado: 'none' é recusado.")
     parser.add_argument("--cond_dim", type=int, default=32,
                         help="Dimensão do embedding do contexto exógeno (só com --gen_channels).")
     parser.add_argument("--gen_holdout_days", type=int, default=0,
                         help="Reserva os últimos N dias da série (train+val) para avaliar o gerador "
                              "fora da amostra: são excluídos do treino, junto de um colchão de "
                              "seq_len-1 janelas para que nenhuma janela de treino os invada. 0 = "
-                             "desligado (comportamento dos braços A0-A6).")
+                             "desligado (configuração operacional: treina em tudo).")
     # Hiperparâmetros de treino do gerador (usados quando NÃO se otimiza; a HPO os sobrepõe)
     parser.add_argument("--gen_lr", type=float, default=1e-3, help="lr do AdamW no treino do gerador.")
     parser.add_argument("--beta", type=float, default=1.0, help="Peso final do KL (β-VAE).")
     parser.add_argument("--kl_anneal_frac", type=float, default=0.0,
                         help="Fração das épocas para subir o KL de 0 a beta (annealing). 0 = desligado.")
-    # Forma da loss de reconstrução (melhoria estrutural contra a suavização/perda de picos)
-    parser.add_argument("--mean_axis_wt", type=float, default=None,
-                        help="Legado: peso único aplicado aos DOIS termos de média. Se omitido, "
-                             "valem os defaults da referência (mean_time_wt=0, mean_feat_wt=1).")
+    # Forma da loss de reconstrução (melhoria estrutural contra a suavização/perda de picos).
+    # Omitidos, valem os defaults da referência (mean_time_wt=0, mean_feat_wt=1).
     parser.add_argument("--mean_time_wt", type=float, default=None,
                         help="Casamento da média sobre o TEMPO por feature. A referência deixa este "
                              "termo desligado: uma reconstrução achatada no nível certo o satisfaz.")
@@ -324,7 +344,8 @@ def build_parser():
     parser.add_argument("--channel_wt", type=str, default="consumption=20,generation=5",
                         help="Pesos por canal na loss, 'nome=peso' separados por vírgula; os demais "
                              "ficam em 1.0. Com a soma uniforme sobre os 44 canais o consumo fica com "
-                             "~1%% da loss, daí o default. Use 'none' para desligar.")
+                             "~1%% da loss, daí o default. A loss uniforme foi aposentada: 'none' é "
+                             "recusado.")
 
     # Otimização de hiperparâmetros (Optuna) do gerador
     parser.add_argument("--optimize", action="store_true",
@@ -336,27 +357,45 @@ def build_parser():
 
     # Diagnóstico
     parser.add_argument("--plots", action="store_true",
-                        help="Gera t-SNE (real vs prior) e os painéis do gerador em "
+                        help="Gera t-SNE e PCA (real vs prior) e os painéis do gerador em "
                              "etc/TimeVAE/<loc>/results/plots/ ao fim da avaliação.")
     parser.add_argument("--tsne_max_samples", type=int, default=1000,
-                        help="Nº máximo de janelas por grupo no t-SNE (custo é O(n²)).")
-    parser.add_argument("--allow_legacy_ckpt", action="store_true",
-                        help="Permite carregar checkpoints com o nome antigo (<cid>-gen-<split>-latent_dim_<d>.pth), "
-                             "de antes do hash de configuração. Só para reproduzir a baseline histórica: a config "
-                             "de treino deles não é verificável e NÃO corresponde às flags passadas.")
+                        help="Nº máximo de janelas por grupo no t-SNE e no PCA (os dois usam os "
+                             "mesmos pontos; o custo do t-SNE é O(n²)).")
     return parser
+
+
+# Eixos do gerador que têm valor fixo. Deixaram de ser flags, mas
+# continuam como ATRIBUTOS de `args` porque o `ClientLearning` os lê (e o mesmo código serve ao VAE
+# de seleção, que ainda os expõe). Eles entram no `-config.json` do checkpoint, então mudar
+# qualquer um faz todo gerador em cache ser retreinado.
+GENERATOR_FIXED = {
+    "trend_poly": 0,             # sem camada de tendência
+    "custom_seas": None,         # sem camada sazonal
+    "use_residual_conn": True,   # sem ela o decoder emite uma constante por canal
+    "window_stride": 1,          # todas as janelas costuradas
+    "align_to_day": False,
+    "gen_val_shuffle": True,     # validação do gerador embaralhada (como na referência)
+    "mean_axis_wt": None,        # peso legado; os dois termos de média vêm de --mean_*_wt
+    "allow_legacy_ckpt": False,  # checkpoints de antes do hash não são aceitos
+}
 
 
 def parse_args(argv=None):
     """Parseia e aplica as derivações que `main()` faz antes de tocar em qualquer modelo."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    for attr in ("channel_wt", "gen_channels"):
+        if is_disabled(getattr(args, attr)):
+            parser.error(f"--{attr} '{getattr(args, attr)}' desligaria a geração condicional com "
+                         f"peso por canal, a única configuração suportada; para reproduzir as "
+                         f"variantes antigas, use um commit anterior (ver CLAUDE.md).")
+    for attr, value in GENERATOR_FIXED.items():
+        setattr(args, attr, value)
     args.device = "cuda:0" if T.cuda.is_available() else "cpu"
-    # `ClientLearning` (e o TimeVAE de seleção, via app-client.py) lê o atributo `custom_seats`;
-    # aqui ele vem parseado da string 'NxL' de `--custom_seas`.
+    # `ClientLearning` lê o atributo `custom_seats` (grafia histórica), parseado da string 'NxL'.
     args.custom_seats = parse_custom_seas(args.custom_seas)
-    args.channel_wt = None if is_disabled(args.channel_wt) else args.channel_wt
-    args.gen_channels = (None if is_disabled(args.gen_channels)
-                         else [c.strip() for c in args.gen_channels.split(",") if c.strip()])
+    args.gen_channels = [c.strip() for c in args.gen_channels.split(",") if c.strip()]
     return args
 
 
@@ -379,7 +418,6 @@ def main():
         args.beta = best["beta"]
         args.kl_anneal_frac = best["kl_anneal_frac"]
         args.reconstruction_wt = best["reconstruction_wt"]
-        args.mean_axis_wt = None  # os pesos separados abaixo têm precedência
         args.mean_time_wt = best["mean_time_wt"]
         args.mean_feat_wt = best["mean_feat_wt"]
         args.var_wt = best["var_wt"]

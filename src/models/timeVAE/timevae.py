@@ -8,8 +8,8 @@ class TimeVAE(nn.Module):
     """VAE de séries temporais, com modo condicional opcional.
 
     Não-condicional (`gen_idx=None`, o default): encoder e decoder operam sobre todos os
-    `feat_dim` canais. É o modelo usado pela seleção de clientes e pelos braços A0-A5 — o
-    caminho é idêntico ao de antes, sem parâmetro novo no state_dict.
+    `feat_dim` canais. É o modelo usado pela seleção de clientes (com `--sel_channels none`)
+    — o caminho é idêntico ao de antes, sem parâmetro novo no state_dict.
 
     Condicional (`gen_idx` dado): o decoder MODELA apenas os canais de `gen_idx` (os endógenos:
     consumo, geração, tensões e derivados) e é CONDICIONADO nos demais (`cond_idx`: clima e
@@ -67,7 +67,7 @@ class TimeVAE(nn.Module):
         """Remonta janelas completas: o contexto real com os canais gerados sobrescritos.
 
         Mantém a saída com os `feat_dim` canais originais, para que tudo a jusante (regressor,
-        gráficos, métricas) continue enxergando o mesmo formato dos braços não-condicionais."""
+        gráficos, métricas) continue enxergando o mesmo formato do modelo não-condicional."""
         if not self.conditional:
             return generated
         out = X_context.clone()

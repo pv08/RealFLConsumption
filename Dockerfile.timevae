@@ -23,4 +23,4 @@ RUN pip install -r requirements.txt --no-cache-dir
 
 COPY . .
 
-# Sem CMD: cada serviço do compose passa o seu próprio `command` com as flags do braço.
+# Sem CMD: cada serviço do compose passa o seu próprio `command` com as flags do gerador.
