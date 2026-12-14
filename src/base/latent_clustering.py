@@ -1,0 +1,229 @@
+"""Clustering OFFLINE das assinaturas latentes dos clientes — biblioteca, sem ponto de entrada.
+
+O fluxo de treino (eval_timevae.py / generate_timevae_experiments.py) só treina e extrai; o
+clustering ficou para depois. Uso, quando for a hora:
+
+    from src.base import latent_clustering as lc
+    payloads, config = lc.load_latents("austin", latent_dim=8)        # suffix="_h30" etc.
+    sigs = {cid: p["weekly"] for cid, p in payloads.items()}
+    rows, windows = lc.cluster_signatures(sigs, n_clusters=5)
+    lc.print_report(windows, lc.summarize(windows, len(sigs)))
+
+Lê as assinaturas que a fase `latent` do eval_timevae.py grava (`etc/TimeVAE/<loc>/latents/<cid>{sufixo}_ld<d>.pkl`)
+ou o `client_latents.pkl` despejado por uma simulação. Para cada janela (cada semana do
+calendário, ou a assinatura fixa) varre as métricas de distância, escolhe a mais estável pelo
+MESMO critério da simulação (`selection_strategy._pick_metric`: menor custo normalizado de
+deslocamento dos centroides entre bootstraps), e registra os grupos e os representantes (medoides).
+
+Por que existe: sem isto, a única forma de julgar a seleção é a loss global do FL, que mistura o
+efeito da seleção com o do agregador, o do modelo e o do acaso da semente.
+
+RESSALVA (medida em 2026-12-14): cada cliente treina o SEU TimeVAE, então as assinaturas vivem em
+espaços latentes distintos — o prior N(0, I) é invariante a rotação e os eixos de cada modelo são
+arbitrários. No teste com ld8, o mesmo cliente com outra semente ficou mais longe de si mesmo
+(0,586) do que de outro cliente (0,334). Os grupos daqui refletem em parte a inicialização, não só
+o cliente. Ver CLAUDE.md.
+
+Veio do antigo `eval_selection.py` (removido); a lógica de varredura e escolha é a mesma.
+"""
+import glob
+import json
+import os
+import pickle
+import re
+from logging import INFO, WARNING
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
+
+from src.base.clustering import BaseClustering
+from src.base.selection_strategy import DISTANCE_FUNCTIONS, LEGACY_DISTANCE_FUNCTIONS
+from src.utils.functions import mkdir_if_not_exists
+from src.utils.logger import log
+
+
+# ----------------------------------------------------------------------
+# Leitura
+# ----------------------------------------------------------------------
+def load_latents(loc, latent_dim, suffix=""):
+    """{cid: payload} das assinaturas de uma execução, mais a config comum dos geradores.
+
+    O nome é casado EXATAMENTE (`<cid>{suffix}_ld<d>.pkl`): um glob solto em `*_ld8.pkl` também
+    pegaria `<cid>_opt_ld8.pkl` e misturaria o gerador base com o otimizado.
+
+    Falha alto se os geradores foram treinados com configs diferentes (épocas, semente, loss...).
+    Era o que o hash no nome garantia no `eval_selection.py`; aqui a comparação é feita pelo
+    `config` gravado em cada `.pkl`, que é o próprio `-config.json` do checkpoint."""
+    tail = re.escape(f"{suffix}_ld{latent_dim}.pkl")
+    pattern = re.compile(rf"^([^_]+){tail}$")
+    payloads = {}
+    for path in sorted(glob.glob(f"etc/TimeVAE/{loc}/latents/*.pkl")):
+        m = pattern.match(os.path.basename(path))
+        if m:
+            with open(path, "rb") as f:
+                payloads[m.group(1)] = pickle.load(f)
+    if not payloads:
+        raise SystemExit(f"Nenhuma assinatura em etc/TimeVAE/{loc}/latents/ casou com "
+                         f"<cid>{suffix}_ld{latent_dim}.pkl. Rode antes o eval_timevae.py com "
+                         f"--mode TSTR|both|latent para cada cliente.")
+
+    reference_cid = next(iter(payloads))
+    reference = payloads[reference_cid]["config"]
+    for cid, payload in payloads.items():
+        cfg = payload["config"]
+        if cfg != reference:
+            diff = sorted(k for k in set(cfg) | set(reference) if cfg.get(k) != reference.get(k))
+            raise SystemExit(
+                f"Os geradores de {reference_cid} e {cid} foram treinados com configs diferentes "
+                f"(diferem em {diff}). Assinaturas de configurações diferentes não são comparáveis; "
+                f"retreine os clientes com as mesmas flags antes de clusterizar.")
+    return payloads, reference
+
+
+def load_simulation_latents(path):
+    """{cid: assinatura} de um `client_latents.pkl` de simulação (ver fl_manager._dump_client_latents)."""
+    with open(path, "rb") as f:
+        payload = pickle.load(f)
+    return {str(cid): sig for cid, sig in payload["latents"].items()}
+
+
+# ----------------------------------------------------------------------
+# Clustering
+# ----------------------------------------------------------------------
+def week_keys(signatures):
+    """Semanas presentes em TODOS os clientes, em ordem.
+
+    Só a interseção é comparável: uma semana que existe para parte dos clientes clusterizaria um
+    subconjunto diferente, e a rotatividade do comitê entre semanas deixaria de significar algo."""
+    per_client = [set(v) for v in signatures.values() if isinstance(v, dict)]
+    if not per_client:
+        return [None]                      # assinatura fixa: uma única janela, sem chave
+    common = set.intersection(*per_client)
+    dropped = set.union(*per_client) - common
+    if dropped:
+        log(WARNING, f"{len(dropped)} semana(s) descartada(s) por não existirem em todos os "
+                     f"clientes: {sorted(dropped, key=lambda k: int(k.split('_')[1]))[:5]}...")
+    return sorted(common, key=lambda k: int(k.split("_")[1]))
+
+
+def matrix(signatures, key):
+    cids = sorted(signatures)
+    X = np.array([signatures[c] if key is None else signatures[c][key] for c in cids])
+    return X, cids
+
+
+def score_metric(X, n_clusters, dist_fn, n_bootstrap, legacy):
+    model = BaseClustering(n_clusters=n_clusters, distance_fn=dist_fn, min_cluster_size=1)
+    stab = model.centroid_stability(X, n_bootstrap=n_bootstrap, legacy=legacy)
+
+    final = BaseClustering(n_clusters=n_clusters, distance_fn=dist_fn, min_cluster_size=1)
+    labels = final.fit_predict(X)
+    reps = final.get_representatives()
+
+    row = {"normalized_cost": stab["normalized_cost"], "mean_cost": stab["mean_cost"],
+           "scale": stab["scale"], "silhouette": np.nan,
+           "calinski_harabasz": np.nan, "davies_bouldin": np.nan}
+    # Os três índices internos exigem ao menos 2 grupos não vazios e menos grupos que amostras.
+    if 1 < len(set(labels)) < len(X):
+        row["silhouette"] = float(silhouette_score(X, labels, metric=dist_fn))
+        row["calinski_harabasz"] = float(calinski_harabasz_score(X, labels))
+        row["davies_bouldin"] = float(davies_bouldin_score(X, labels))
+    return row, labels, reps
+
+
+def jaccard(a, b):
+    a, b = set(a), set(b)
+    return len(a & b) / len(a | b) if (a or b) else 1.0
+
+
+def cluster_signatures(signatures, n_clusters, n_bootstrap=50, legacy=False):
+    """Varre métricas por janela e escolhe a vencedora pelo critério da simulação.
+
+    Devolve `(rows, windows)`: `rows` tem uma linha por (janela, métrica) para o CSV de qualidade;
+    `windows` tem, por janela, a métrica vencedora, os grupos (`labels {cid: grupo}`), os
+    representantes e o Jaccard com a janela anterior — o comitê que a seleção usaria."""
+    distances = LEGACY_DISTANCE_FUNCTIONS if legacy else DISTANCE_FUNCTIONS
+    keys = week_keys(signatures)
+    rows, windows = [], []
+    for key in keys:
+        X, cids = matrix(signatures, key)
+        if len(cids) <= n_clusters:
+            log(WARNING, f"{key or 'fixed'}: {len(cids)} clientes <= {n_clusters} grupos; pulando.")
+            continue
+        per_metric = {}
+        for name, fn in distances.items():
+            try:
+                row, labels, reps = score_metric(X, n_clusters, fn, n_bootstrap, legacy)
+            except Exception as exc:
+                log(WARNING, f"{key or 'fixed'}/{name}: descartada ({type(exc).__name__}: {exc})")
+                continue
+            reps_cids = [cids[i] for i in reps]
+            sizes = np.bincount(labels, minlength=n_clusters).tolist()
+            per_metric[name] = (row, labels, reps_cids)
+            rows.append({"week": key or "all", "metric": name, "n_clients": len(cids),
+                         "n_clusters": n_clusters, "cluster_sizes": "|".join(map(str, sizes)),
+                         "representatives": "|".join(map(str, reps_cids)),
+                         "legacy_stability": legacy, **row})
+        if not per_metric:
+            continue
+        # Mesmo critério da simulação (selection_strategy._pick_metric).
+        cost = "mean_cost" if legacy else "normalized_cost"
+        best = (max if legacy else min)(per_metric, key=lambda m: per_metric[m][0][cost])
+        row, labels, reps_cids = per_metric[best]
+        windows.append({"week": key or "all", "metric": best,
+                        "normalized_cost": row["normalized_cost"], "silhouette": row["silhouette"],
+                        "labels": {c: int(l) for c, l in zip(cids, labels)},
+                        "representatives": reps_cids})
+
+    for i, w in enumerate(windows):
+        w["jaccard_prev"] = None if i == 0 else jaccard(windows[i - 1]["representatives"],
+                                                        w["representatives"])
+    for row in rows:
+        win = next((w for w in windows if w["week"] == row["week"]), None)
+        row["winning_metric"] = win["metric"] if win else None
+        row["is_winner"] = row["metric"] == row["winning_metric"]
+        row["jaccard_prev"] = np.nan if win is None or win["jaccard_prev"] is None else win["jaccard_prev"]
+    return rows, windows
+
+
+def summarize(windows, n_clients):
+    """Rotatividade do comitê, cobertura e métricas vencedoras."""
+    js = [w["jaccard_prev"] for w in windows if w["jaccard_prev"] is not None]
+    chosen = {r for w in windows for r in w["representatives"]}
+    counts = pd.Series([w["metric"] for w in windows]).value_counts().to_dict() if windows else {}
+    return {"n_windows": len(windows),
+            "jaccard_mean": float(np.mean(js)) if js else None,
+            "jaccard_min": float(np.min(js)) if js else None,
+            "jaccard_max": float(np.max(js)) if js else None,
+            "coverage": len(chosen), "n_clients": n_clients,
+            "winning_metrics": {k: int(v) for k, v in counts.items()}}
+
+
+def print_report(windows, summary):
+    print(f"\n{'janela':>10} {'métrica vencedora':>20} {'custo_norm':>11} {'silhueta':>9} "
+          f"{'Jaccard c/ anterior':>20}  comitê")
+    for w in windows:
+        j = "-" if w["jaccard_prev"] is None else f"{w['jaccard_prev']:.2f}"
+        print(f"{w['week']:>10} {w['metric']:>20} {w['normalized_cost']:11.4f} "
+              f"{w['silhouette']:9.3f} {j:>20}  {','.join(sorted(w['representatives']))}")
+    if summary["jaccard_mean"] is not None:
+        print(f"\nRotatividade do comitê: Jaccard médio entre semanas consecutivas "
+              f"{summary['jaccard_mean']:.3f} (min {summary['jaccard_min']:.2f}, "
+              f"max {summary['jaccard_max']:.2f})")
+    print(f"Cobertura: {summary['coverage']}/{summary['n_clients']} clientes entram em algum comitê")
+    print("Métrica vencedora: " + ", ".join(f"{m} em {c}/{summary['n_windows']} janela(s)"
+                                           for m, c in summary["winning_metrics"].items()))
+
+
+def save_outputs(loc, mode, tag, rows, windows, summary, meta):
+    """CSV de qualidade (uma linha por janela × métrica) e JSON dos comitês (insumo da seleção)."""
+    out_dir = f"etc/TimeVAE/{loc}/results/clusters"
+    mkdir_if_not_exists(out_dir)
+    csv_path = f"{out_dir}/selection_quality_{mode}{tag}.csv"
+    pd.DataFrame([{"loc": loc, "mode": mode, **r} for r in rows]).to_csv(csv_path, index=False)
+    json_path = f"{out_dir}/committees_{mode}{tag}.json"
+    with open(json_path, "w") as f:
+        json.dump({**meta, "mode": mode, "summary": summary, "windows": windows}, f, indent=2,
+                  default=lambda o: o.item() if hasattr(o, "item") else str(o))
+    return csv_path, json_path

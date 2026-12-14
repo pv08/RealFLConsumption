@@ -67,28 +67,6 @@ def _timevae_phase_wrapper(queue, args, phase, splits):
         queue.put({"status": "error", "message": str(e) + "\n" + traceback.format_exc()})
 
 
-def _selection_pretrain_wrapper(queue, args, mode):
-    """Treina (ou carrega) o TimeVAE de SELECAO de um cliente e devolve a assinatura latente.
-
-    Mesmo motivo dos outros wrappers: ao sair, o processo devolve toda a memoria CUDA, entao a
-    vaga de GPU liberada em seguida esta de fato livre. E o mesmo caminho que o cliente da
-    simulacao percorre no INITIAL_EVAL (`_evaluate_wrapper`), so que sem o FL em volta — o
-    checkpoint gravado aqui e exatamente o que a simulacao vai encontrar no cache, desde que as
-    flags do TimeVAE sejam as mesmas.
-    """
-    try:
-        from src.client_learning import ClientLearning
-        from src.utils.functions import seed_all
-
-        seed_all(args.seed)
-        trainer = ClientLearning(args=args, cid=args.filter_bs, seed=args.seed)
-        latent_space = trainer.get_latent_space(args.latent_dim, args.timevae_epochs,
-                                                mode=mode, samples_per_week=args.samples_per_week)
-        queue.put({"status": "success", "result": latent_space})
-    except Exception as e:
-        queue.put({"status": "error", "message": str(e) + "\n" + traceback.format_exc()})
-
-
 class ProcessExecutor:
     @staticmethod
     def run_train(args, params, hparams: dict=None):
@@ -132,26 +110,6 @@ class ProcessExecutor:
 
         if response["status"] == "error":
             raise RuntimeError(f"Evaluation Subprocess Error: {response['message']}")
-
-        return response["result"]
-
-    @staticmethod
-    def run_selection_pretrain(args, mode: str="weekly"):
-        ctx = mp.get_context('spawn')
-        queue = ctx.Queue()
-
-        p = ctx.Process(target=_selection_pretrain_wrapper, args=(queue, args, mode))
-        p.start()
-        try:
-            response = queue.get()
-        except Exception as e:
-            p.kill()
-            raise RuntimeError(f"Queue Error: {e}")
-
-        p.join()
-
-        if response["status"] == "error":
-            raise RuntimeError(f"Selection pretrain Subprocess Error: {response['message']}")
 
         return response["result"]
 

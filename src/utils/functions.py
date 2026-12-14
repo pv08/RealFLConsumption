@@ -128,6 +128,16 @@ def is_disabled(value) -> bool:
     return value is None or str(value).strip().lower() in ("", "none")
 
 
+def pearson(a, b) -> float:
+    """Correlação de Pearson entre dois arrays (achatados), tolerante a série constante: devolve
+    nan em vez de estourar/avisar. Mede só se as curvas sobem e descem juntas — é invariante a
+    deslocamento e escala, então r alto com R² negativo significa nível/amplitude errados."""
+    a, b = np.ravel(np.asarray(a, dtype=float)), np.ravel(np.asarray(b, dtype=float))
+    if a.std() == 0 or b.std() == 0:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def resolve_mean_wts(args):
     """Resolve os pesos dos dois termos de casamento de média do TimeVAE.
 

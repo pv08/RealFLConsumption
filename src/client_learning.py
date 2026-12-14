@@ -435,6 +435,58 @@ class ClientLearning:
         W = np.concatenate(kept, axis=0) if kept else parts[0]
         return self._apply_gen_holdout(W, split, holdout), cons_idx
 
+    # ------------------------------------------------------------------
+    # Assinatura latente a partir do gerador (fase `latent` do eval_timevae)
+    # ------------------------------------------------------------------
+    def calendar_week(self, W: np.ndarray) -> np.ndarray:
+        """Semana do ano de cada janela, lida no canal `week_of_year` do ÚLTIMO passo de entrada
+        (o "agora" da janela) e devolvida na escala original (inteiros).
+
+        Por que pelo calendário e não pelo índice da janela: os clientes têm números diferentes de
+        janelas (lacunas removidas no pré-processamento; em austin, de ~30,1 mil a ~31,3 mil), então
+        o "bloco N de 672 janelas" cai em datas diferentes para cada cliente e as assinaturas
+        semanais deixariam de ser comparáveis semana a semana. `year` é constante nos dados, então
+        a semana sozinha identifica o período."""
+        j = self.channel_index("week_of_year")
+        F = len(self.x_scaler.feature_names_in_)
+        k = F - 1 - j            # canal da janela -> coluna do scaler (ver channel_names)
+        cols = np.zeros((len(W), F), dtype=np.float64)
+        cols[:, k] = W[:, self.args.num_lags - 1, j]
+        return np.rint(self.x_scaler.inverse_transform(cols)[:, k]).astype(np.int64)
+
+    def generative_latents(self, gen, W: np.ndarray, batch_size: int = 1024):
+        """`z_mean` e `z_log_var` do encoder do gerador para cada janela de W, na ordem de W.
+
+        O encoder do gerador condicional vê a janela INTEIRA (q(z|x,c)); o latente, portanto, guarda
+        o que o contexto exógeno não explica do comportamento do medidor."""
+        gen.eval()
+        gen.to(self.args.device)
+        means, logvars = [], []
+        with T.no_grad():
+            for i in range(0, len(W), batch_size):
+                X = T.from_numpy(W[i:i + batch_size]).float().to(self.args.device)
+                z_mean, z_log_var, _ = gen.encoder(X)
+                means.append(z_mean.cpu())
+                logvars.append(z_log_var.cpu())
+        return T.cat(means).numpy(), T.cat(logvars).numpy()
+
+    @staticmethod
+    def latent_signatures(z_mean: np.ndarray, weeks: np.ndarray, min_week_windows: int):
+        """Agrega o latente por janela nas duas assinaturas que a seleção usa.
+
+        - fixed: média global de `z_mean` (um vetor);
+        - weekly: `{f"week_{w}": média das janelas da semana w}`, só para as semanas com pelo menos
+          `min_week_windows` janelas — semanas parciais (borda do período, lacunas) dariam médias
+          sobre poucos dias, não comparáveis às demais. Chaves pela semana do CALENDÁRIO, ver
+          `calendar_week`."""
+        fixed = z_mean.mean(axis=0)
+        weekly = {}
+        for w in np.unique(weeks):
+            mask = weeks == w
+            if mask.sum() >= min_week_windows:
+                weekly[f"week_{int(w)}"] = z_mean[mask].mean(axis=0)
+        return fixed, weekly
+
     def _build_generative_vae(self, latent_dim: int, hidden_dims=None, gen_channels=None,
                               cond_dim: int=None):
         from src.models.timeVAE.timevae import TimeVAE
@@ -481,9 +533,9 @@ class ClientLearning:
     def _gen_config_hash(self, cfg: dict) -> str:
         """Hash curto de tudo que muda os PESOS resultantes de um VAE.
 
-        Hoje só o VAE de SELEÇÃO o usa no nome do checkpoint (o `pretrain_selection_vae.py`
-        depende disso para gravar exatamente o arquivo que a simulação procura). O gerador
-        dispensou o hash: o nome é fixo e a verificação é feita contra o `-config.json`."""
+        Hoje só o VAE de SELEÇÃO da simulação o usa no nome do checkpoint, para que trocar a
+        configuração nunca recarregue um checkpoint velho em silêncio. O gerador dispensou o hash:
+        o nome é fixo e a verificação é feita contra o `-config.json`."""
         blob = json.dumps(cfg, sort_keys=True, default=str)
         return hashlib.sha256(blob.encode()).hexdigest()[:8]
 
@@ -537,9 +589,16 @@ class ClientLearning:
         ckpt = f'etc/TimeVAE/{self.args.loc}/ckpt/{stem}.pth'
         cfg_path = f'etc/TimeVAE/{self.args.loc}/logs/{stem}-config.json'
 
+        # O round-trip por JSON normaliza tipos (tuplas, numpy) do mesmo jeito que a gravação.
+        wanted = json.loads(json.dumps(cfg, default=str))
+
+        def tagged(model):
+            # Quem consome o gerador (ex.: a fase `latent` do eval_timevae) grava a config exata do
+            # checkpoint junto com o que extraiu dele, sem recalcular o nome nem o dict.
+            model.gen_config, model.ckpt_path = wanted, ckpt
+            return model
+
         if cache and not force and os.path.exists(ckpt):
-            # O round-trip por JSON normaliza tipos (tuplas, numpy) do mesmo jeito que a gravação.
-            wanted = json.loads(json.dumps(cfg, default=str))
             stored = None
             if os.path.exists(cfg_path):
                 with open(cfg_path) as f:
@@ -547,7 +606,7 @@ class ClientLearning:
             if stored == wanted:
                 log(INFO, f"{self.cid}'s generative TimeVAE ({split}{tag}) found at {ckpt}. Loading state dict")
                 gen.load_state_dict(T.load(ckpt, map_location=self.args.device))
-                return gen
+                return tagged(gen)
             diff = sorted(k for k in set(wanted) | set(stored or {})
                           if (stored or {}).get(k) != wanted.get(k))
             log(INFO, f"{self.cid}: cached generator {ckpt} was trained with a different config "
@@ -565,7 +624,7 @@ class ClientLearning:
                       f"set, so loading the LEGACY checkpoint {legacy}. Its training config is NOT "
                       f"verifiable and probably does not match the flags you just passed.")
             gen.load_state_dict(T.load(legacy, map_location=self.args.device))
-            return gen
+            return tagged(gen)
 
         log(INFO, f"{self.cid}'s generative TimeVAE ({split}{tag}, latent_dim {latent_dim}) training {cfg}")
         tr_loader, val_loader = self._generative_loaders(split, batch_size=batch_size)
@@ -582,7 +641,7 @@ class ClientLearning:
             with open(cfg_path, "w") as f:
                 json.dump(cfg, f, indent=2, default=str)
             log(INFO, f"Generative TimeVAE saved on {ckpt}")
-        return gen
+        return tagged(gen)
 
     def _context_indices(self, n: int, n_ctx: int) -> T.Tensor:
         """`n` índices de janelas de contexto, percorrendo uma permutação embaralhada.

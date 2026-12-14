@@ -14,7 +14,11 @@ O gerador é sempre o mesmo (CVAE: gera os 6 canais endógenos, condicionado em
 clima/calendário; peso por canal; hidden [50,100,200], batch 16) — o vencedor da investigação
 contra o repositório de referência. As variantes anteriores estão no histórico do git.
 
-`--mode baseline` treina no real e testa no real, sem gerador.
+Além das avaliações, cada cliente extrai a sua assinatura latente com o mesmo gerador (fase
+`latent` do eval_timevae.py). O clustering dos clientes fica FORA deste fluxo: as assinaturas em
+etc/TimeVAE/<loc>/latents/ são o insumo de src/base/latent_clustering.py.
+
+`--mode baseline` treina no real e testa no real, sem gerador (e sem assinatura).
 """
 import yaml
 from argparse import ArgumentParser
@@ -45,8 +49,13 @@ def output_names(args):
     if args.mode == "baseline":
         return ["etc/TimeVAE/<loc>/results/<Model>/<cid>_BASELINE_metrics.csv"]
     h = f"_h{args.gen_holdout_days}" if args.gen_holdout_days > 0 else ""
-    return [f"etc/TimeVAE/<loc>/results/<Model>/<cid>_<TSTR|TRTS>{h}_metrics_ld<d>.csv",
-            f"etc/TimeVAE/<loc>/results/plots/<cid>_<tsne|pca>_*{h}_ld<d>.png"]
+    names = [f"etc/TimeVAE/<loc>/results/<Model>/<cid>_<TSTR|TRTS>{h}_metrics_ld<d>.csv"]
+    if args.plots:
+        names.append(f"etc/TimeVAE/<loc>/results/plots/<cid>_<tsne|pca>_*{h}_ld<d>.png")
+    if args.latents:
+        names += [f"etc/TimeVAE/<loc>/latents/<cid>{h}_ld<d>.pkl  (assinatura fixa/semanal + z_mean por janela)",
+                  f"etc/TimeVAE/<loc>/results/latent/<cid>{h}_LATENT_metrics_ld<d>.csv"]
+    return names
 
 
 def build_service(cid, args):
@@ -93,7 +102,8 @@ def build_service(cid, args):
         ] + (["--latent_dim", str(args.latent_dim)] if args.latent_dim is not None else [])
           + (["--r_batch_size", str(args.r_batch_size)] if args.r_batch_size else [])
           + (["--gen_holdout_days", str(args.gen_holdout_days)] if args.gen_holdout_days > 0 else [])
-          + (["--plots"] if args.plots else []),
+          + (["--plots"] if args.plots else [])
+          + (["--min_week_windows", str(args.min_week_windows)] if args.latents else ["--no_latents"]),
         "command": command,
     }
 
@@ -129,6 +139,10 @@ def main():
     parser.add_argument("--plots", action="store_true", default=True)
     parser.add_argument("--no_plots", dest="plots", action="store_false",
                         help="Pula os gráficos (mais rápido; o t-SNE é O(n²)).")
+    parser.add_argument("--no_latents", dest="latents", action="store_false", default=True,
+                        help="Não extrai a assinatura latente.")
+    parser.add_argument("--min_week_windows", type=int, default=336,
+                        help="Mínimo de janelas para uma semana entrar na assinatura semanal.")
     parser.add_argument("--out", type=str, default=None,
                         help="Default: docker-compose.timevae.<loc>.<modelo>.yml")
     args = parser.parse_args()
@@ -136,6 +150,8 @@ def main():
     if args.mode == "baseline" and args.latent_dim is not None:
         log(INFO, f"--latent_dim {args.latent_dim} ignorado: --mode baseline não treina gerador.")
         args.latent_dim = None
+    if args.mode == "baseline":
+        args.latents = False       # baseline não treina gerador: não há latente
     cids = args.filter_bs or get_available_clients_location(args.loc)
     if args.out is None:
         args.out = f"docker-compose.timevae.{args.loc}.{args.model_name}.yml"

@@ -11,8 +11,18 @@ Frameworks:
 O gerador modela janelas de comprimento num_lags+output_dim sobre os canais reais
 (consumo incluso); X e y sintéticos saem por separação temporal da janela — sem o
 artifício concat_X_y. Ver src/client_learning.py (build_generative_windows / sample_synthetic).
+
+Além da avaliação, o MESMO gerador do split de treino produz a assinatura latente do cliente
+(fase `latent`): o `z_mean` do encoder por janela, agregado em assinatura fixa e semanal (semanas do
+calendário), mais um CSV de qualidade do latente (dimensões ativas, KL, reconstrução). É o insumo do
+clustering e da seleção de clientes.
+
+O clustering dos clientes NÃO é feito aqui: este script só treina e extrai. As assinaturas gravadas
+são o insumo de `src/base/latent_clustering.py`.
 """
+import pickle
 import time
+import numpy as np
 import pandas as pd
 import torch as T
 import torch.nn as nn
@@ -24,7 +34,7 @@ from src.client_learning import ClientLearning
 from src.data import LocalFileDataset
 from src.utils.functions import (get_model, inverse_transform_test, mkdir_if_not_exists,
                                  is_disabled, parse_channel_weights, parse_custom_seas,
-                                 resolve_mean_wts, seed_all)
+                                 pearson, resolve_mean_wts, seed_all)
 from src.utils.gpu_lock import GPULock
 from src.utils.logger import log
 from src.utils.process_executor import ProcessExecutor
@@ -65,12 +75,16 @@ def evaluate_model(cl, model, loader):
     loss, mse, rmse, mae, mape, r2, nrmse, pinball, y_true, y_pred = cl.test(
         model, loader, nn.MSELoss(), device=cl.args.device)
     scaled = {"loss": float(loss), "MSE": float(mse), "RMSE": float(rmse), "MAE": float(mae),
-              "MAPE": float(mape), "R2": float(r2), "NRMSE": float(nrmse), "pinball": float(pinball)}
+              "MAPE": float(mape), "R2": float(r2), "NRMSE": float(nrmse), "pinball": float(pinball),
+              "r": pearson(y_true.numpy(), y_pred.numpy())}
     y_true_inv, y_pred_inv = inverse_transform_test(y_true.numpy(), y_pred.numpy(),
                                                     cl.y_scaler, round_preds=False, dims=[0])
     imse, irmse, imae, imape, ir2, inrmse, ipinball = cl.accumulate_metrics(y_true_inv, y_pred_inv)
+    # r ao lado do R²: R² <= r² sempre (r² é o melhor R² que uma correção afim da previsão daria),
+    # então a distância entre os dois é o erro de nível/escala, e r baixo é erro de forma.
     inverted = {"MSE": float(imse), "RMSE": float(irmse), "MAE": float(imae), "MAPE": float(imape),
-                "R2": float(ir2), "NRMSE": float(inrmse), "pinball": float(ipinball)}
+                "R2": float(ir2), "NRMSE": float(inrmse), "pinball": float(ipinball),
+                "r": pearson(y_true_inv, y_pred_inv)}
     return scaled, inverted
 
 
@@ -226,6 +240,94 @@ def run_plots(cl, args, splits):
             out_path=f'{plots_dir}/{cl.cid}_generator_{split}{suffix}.png')
 
 
+def run_latent(cl, args):
+    """Extrai a assinatura latente do cliente com o gerador do split de TREINO e mede a qualidade
+    do latente.
+
+    O gerador vem do cache quando o TSTR acabou de treiná-lo (mesmo `-config.json`); em
+    `--mode latent` ele é treinado se faltar. O latente é calculado sobre as mesmas janelas em que
+    o gerador treinou (`build_generative_windows("train")`, que já exclui o holdout).
+
+    Produtos:
+      - `etc/TimeVAE/<loc>/latents/<cid>{run_suffix}_ld<d>.pkl`: assinaturas `fixed` e `weekly`,
+        o `z_mean` por janela com a semana do calendário de cada uma (para reagregar sem retreinar)
+        e a config do checkpoint;
+      - `etc/TimeVAE/<loc>/results/latent/<cid>{run_suffix}_LATENT_metrics_ld<d>.csv`: dimensões
+        ativas, KL, reconstrução do consumo dentro e fora da amostra e o efeito do z na saída —
+        o alarme de colapso posterior, que não aparece nas métricas de reconstrução.
+
+    Os dois ficam fora de `results/<Model>/` porque não dependem do regressor."""
+    from src.utils.graphs import reconstruct_windows, to_kw
+
+    start_time = time.time()
+    log(INFO, "===== LATENT: assinatura latente do cliente =====")
+    gen = cl.train_generative_timevae(latent_dim=args.latent_dim, epochs=args.timevae_epochs,
+                                      split="train", **gen_kwargs(args, cl))
+    W, cons = cl.build_generative_windows("train")
+    z_mean, z_log_var = cl.generative_latents(gen, W)
+    weeks = cl.calendar_week(W)
+    fixed, weekly = cl.latent_signatures(z_mean, weeks, args.min_week_windows)
+
+    # --- qualidade do latente ---------------------------------------------------------------
+    kl = -0.5 * (1 + z_log_var - z_mean ** 2 - np.exp(z_log_var))      # (N, d)
+    active = int((z_mean.var(axis=0) > 0.01).sum())
+
+    def target_fit(windows):
+        rec = reconstruct_windows(cl, gen, windows)
+        real = to_kw(windows[:, args.num_lags, cons], cl.y_scaler)
+        fit = to_kw(rec[:, args.num_lags, cons], cl.y_scaler)
+        return float(np.mean((real - fit) ** 2)), pearson(real, fit)
+
+    mse_in, r_in = target_fit(W)
+    W_test, _ = cl.build_generative_windows("test")
+    mse_out, r_out = target_fit(W_test)
+
+    # Efeito do z: com o contexto exógeno FIXO, quanto a saída do consumo varia ao trocar o z.
+    # Perto de 0 = o decoder ignora o latente (colapso) e a assinatura não carrega informação.
+    n_ctx, n_z = min(200, len(W)), 20
+    ctx = W[np.linspace(0, len(W) - 1, n_ctx).astype(int)]
+    gen.eval()
+    with T.no_grad():
+        C = T.from_numpy(np.repeat(ctx, n_z, axis=0)).float().to(args.device)
+        z = T.randn(len(C), args.latent_dim, device=args.device,
+                    generator=T.Generator(device=args.device).manual_seed(args.seed))
+        out = gen.assemble(C, gen.decoder(z, gen.condition(C))).cpu().numpy()
+    cons_out = to_kw(out[:, :, cons], cl.y_scaler).reshape(n_ctx, n_z, -1)
+    z_effect = float(cons_out.std(axis=1).mean() / to_kw(W[:, :, cons], cl.y_scaler).std())
+
+    # --- gravação ---------------------------------------------------------------------------
+    suffix = f'{run_suffix(args)}_ld{args.latent_dim}'
+    lat_dir = f'etc/TimeVAE/{args.loc}/latents'
+    res_dir = f'etc/TimeVAE/{args.loc}/results/latent'
+    mkdir_if_not_exists(lat_dir)
+    mkdir_if_not_exists(res_dir)
+    payload = {"client": str(args.filter_bs), "loc": args.loc, "latent_dim": args.latent_dim,
+               "seed": args.seed, "config": gen.gen_config, "ckpt": gen.ckpt_path,
+               "fixed": fixed, "weekly": weekly,
+               "z_mean": z_mean.astype(np.float32), "week_of_year": weeks,
+               "min_week_windows": args.min_week_windows}
+    pkl_path = f'{lat_dir}/{args.filter_bs}{suffix}.pkl'
+    with open(pkl_path, "wb") as f:
+        pickle.dump(payload, f)
+
+    row = {"client": args.filter_bs, "seed": args.seed, "latent_dim": args.latent_dim,
+           "gen_holdout_days": args.gen_holdout_days, "n_windows": len(W),
+           "n_weeks": len(weekly), "first_week": min(weeks), "last_week": max(weeks),
+           "active_units": active, "kl_total": float(kl.sum(axis=1).mean()),
+           "kl_max_dim": float(kl.mean(axis=0).max()),
+           "zmean_std": float(z_mean.std(axis=0).mean()),
+           "fixed_norm_over_std": float(np.linalg.norm(fixed) / z_mean.std(axis=0).mean()),
+           "recon_train_MSE_kW2": mse_in, "recon_train_r": r_in,
+           "recon_test_MSE_kW2": mse_out, "recon_test_r": r_out,
+           "z_effect": z_effect, "runtime_mins": (time.time() - start_time) / 60.0}
+    csv_path = f'{res_dir}/{args.filter_bs}{run_suffix(args)}_LATENT_metrics_ld{args.latent_dim}.csv'
+    pd.DataFrame([row]).to_csv(csv_path, index=False)
+    log(INFO, f"[LATENT] {len(weekly)} semanas, {active}/{args.latent_dim} dimensões ativas, "
+              f"KL {row['kl_total']:.2f}, recon r {r_in:.3f} (treino) / {r_out:.3f} (teste), "
+              f"efeito do z {z_effect:.1%}")
+    log(INFO, f"[LATENT] assinatura em {pkl_path}; qualidade em {csv_path}")
+
+
 def run_phase_body(cl, args, phase, splits=None):
     """Executa uma fase da avaliação no processo atual.
 
@@ -245,6 +347,8 @@ def run_phase_body(cl, args, phase, splits=None):
         return run_baseline(cl, args)
     if phase == "plots":
         return run_plots(cl, args, splits)
+    if phase == "latent":
+        return run_latent(cl, args)
     raise ValueError(f"Fase desconhecida: {phase}")
 
 
@@ -275,7 +379,10 @@ def build_parser():
     parser.add_argument("--num_lags", type=int, default=96)
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--mode", type=str, default="both", help="[TSTR, TRTS, both, baseline]")
+    parser.add_argument("--mode", type=str, default="both",
+                        choices=["TSTR", "TRTS", "both", "baseline", "latent"],
+                        help="'latent' só extrai a assinatura latente (treina o gerador se faltar, "
+                             "sem regressor); TSTR/both também a extraem, salvo --no_latents.")
     parser.add_argument("--log_every", type=int, default=None,
                         help="Intervalo (em épocas) das linhas de andamento do treino do TimeVAE. "
                              "Default: ~25 linhas por treino. A barra tqdm só aparece em terminal "
@@ -355,6 +462,13 @@ def build_parser():
     parser.add_argument("--hpo_r_epochs", type=int, default=8, help="Épocas do regressor por trial (objetivo TSTR).")
     parser.add_argument("--hpo_n_synthetic", type=int, default=5000, help="Amostras sintéticas por trial da HPO.")
 
+    # Assinatura latente (fase `latent`)
+    parser.add_argument("--no_latents", dest="latents", action="store_false", default=True,
+                        help="Não extrai a assinatura latente depois do TSTR.")
+    parser.add_argument("--min_week_windows", type=int, default=336,
+                        help="Mínimo de janelas para uma semana do calendário entrar na assinatura "
+                             "semanal (336 = meia semana a 15 min); semanas parciais ficam de fora.")
+
     # Diagnóstico
     parser.add_argument("--plots", action="store_true",
                         help="Gera t-SNE e PCA (real vs prior) e os painéis do gerador em "
@@ -405,6 +519,7 @@ def main():
     log(INFO, f"eval_timevae args: {args}")
 
     start = time.time()
+
     # Com arbitragem de GPU quem constrói o ClientLearning é o subprocesso de cada fase; carregar
     # os .npy aqui só seguraria memória enquanto se espera a vaga.
     cl = ClientLearning(args=args, cid=args.filter_bs, seed=args.seed) if args.gpu_slots <= 0 else None
@@ -435,6 +550,8 @@ def main():
         splits.append("test")
     if args.mode == "baseline":
         dispatch(args, "baseline", cl)
+    if args.mode == "latent" or (args.latents and args.mode in ("TSTR", "both")):
+        dispatch(args, "latent", cl)
 
     if args.plots and splits:
         log(INFO, "===== Gráficos de diagnóstico =====")

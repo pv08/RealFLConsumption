@@ -9,6 +9,9 @@
 # Cada modelo gera o seu docker-compose (generate_timevae_experiments.py) e sobe todos os
 # clientes juntos; quem limita a GPU e o GPULock, via -gpu_slots. O gerador e sempre o
 # mesmo (geracao condicional; as variantes antigas estao no historico do git, ver CLAUDE.md).
+#
+# Cada cliente tambem extrai a sua assinatura latente (etc/TimeVAE/<loc>/latents/); -no_latents
+# pula essa fase. O clustering dos clientes fica fora deste script.
 
 TARGET_LOC=""
 MODELS=(rnn lstm gru)
@@ -23,6 +26,7 @@ MODE="both"
 R_BATCH_SIZE=""
 BATCH_SIZE=""
 LATENT_DIM=""
+LATENTS=true
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -83,6 +87,10 @@ while [[ $# -gt 0 ]]; do
             LATENT_DIM="$2"
             shift 2
             ;;
+        --no_latents|-no_latents)
+            LATENTS=false
+            shift
+            ;;
         *)
             echo "[!] - Unknown argument: $1"
             exit 1
@@ -108,7 +116,7 @@ if [[ -z "$TARGET_LOC" ]]; then
     echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [-models rnn lstm gru]"
     echo "            [-mode both|TSTR|TRTS|baseline] [-seed 0] [-gpu_slots <n>] [-timevae_epochs <n>]"
     echo "            [-r_epochs <n>] [-r_batch_size <n>] [-batch_size <n>] [-latent_dim <n>] [-gen_holdout_days <n>]"
-    echo "            [-no_plots] [-notify]"
+    echo "            [-no_latents] [-no_plots] [-notify]"
     exit 1
 fi
 
@@ -147,6 +155,10 @@ LATENT_DIM_ARG=""
 if [[ -n "$LATENT_DIM" ]]; then
     LATENT_DIM_ARG="--latent_dim $LATENT_DIM"
 fi
+LATENT_ARGS=""
+if [[ "$LATENTS" == "false" ]]; then
+    LATENT_ARGS="--no_latents"
+fi
 
 # Safety net: if the script gets interrupted mid-run, still tear down
 # whichever compose stack is currently up so container names are freed.
@@ -170,7 +182,8 @@ for i in "${!MODELS[@]}"; do
         --seed "$SEED" --gpu_slots "$GPU_SLOTS" \
         --timevae_epochs "$TIMEVAE_EPOCHS" --r_epochs "$R_EPOCHS" \
         --mode "$MODE" \
-        --out "$COMPOSE_FILE" $HOLDOUT_ARG $PLOTS_ARG $R_BATCH_SIZE_ARG $BATCH_SIZE_ARG $LATENT_DIM_ARG
+        --out "$COMPOSE_FILE" $HOLDOUT_ARG $PLOTS_ARG $R_BATCH_SIZE_ARG $BATCH_SIZE_ARG $LATENT_DIM_ARG \
+        $LATENT_ARGS
 
     if [[ ! -f "$COMPOSE_FILE" ]]; then
         echo "[!] - Expected compose file ${COMPOSE_FILE} was not generated. Skipping..."

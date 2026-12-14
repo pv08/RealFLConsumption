@@ -29,7 +29,7 @@ import matplotlib.pyplot as plt
 from logging import INFO
 from typing import Optional, Sequence, Tuple
 
-from src.utils.functions import mkdir_if_not_exists
+from src.utils.functions import mkdir_if_not_exists, pearson as _pearson
 from src.utils.logger import log
 
 # Cores fixas: o real é sempre o preto/cinza, o gerador A o laranja e o B o verde.
@@ -106,13 +106,6 @@ def target_series(W: np.ndarray, num_lags: int, cons_idx: int) -> np.ndarray:
     Com stride 1 entre janelas, isso reconstitui a própria série de consumo."""
     return W[:, num_lags, cons_idx]
 
-
-def _pearson(a: np.ndarray, b: np.ndarray) -> float:
-    """Correlação de Pearson tolerante a série constante (devolve nan em vez de estourar)."""
-    a, b = np.ravel(a), np.ravel(b)
-    if a.std() == 0 or b.std() == 0:
-        return float("nan")
-    return float(np.corrcoef(a, b)[0, 1])
 
 
 # ----------------------------------------------------------------------
