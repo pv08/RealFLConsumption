@@ -74,7 +74,9 @@ def build_service(cid, args, build=False):
             command[command.index("--batch_size") + 1] = str(args.batch_size)
     service = {
         "image": "timevae-eval-img",
-        "container_name": f"timevae-{args.loc}-{args.model_name}-{cid}",
+        # Sem o modelo no nome, como os fl_client_<cid> da simulação: o compose de outro modelo
+        # RECRIA o contêiner do cliente em vez de deixar mais 25 parados a cada modelo varrido.
+        "container_name": f"timevae-{args.loc}-{cid}",
         "runtime": "nvidia",
         # ./lock_dir é o MESMO diretório do host em todos os serviços: é isso que faz o flock do
         # GPULock valer entre contêineres (mesmo bind que generate_simulation.py usa).

@@ -328,12 +328,24 @@ def run_latent(cl, args):
     log(INFO, f"[LATENT] assinatura em {pkl_path}; qualidade em {csv_path}")
 
 
+def log_device(args, phase):
+    """Registra em que dispositivo a fase roda. Fica aqui (e não no parse_args) porque o nome da
+    GPU exige criar um contexto CUDA, o que só convém no processo que de fato vai usá-la."""
+    if str(args.device).startswith("cuda"):
+        idx = T.device(args.device).index or 0
+        log(INFO, f"[{phase}] dispositivo: {args.device} ({T.cuda.get_device_name(idx)}), "
+                  f"torch {T.__version__}, CUDA {T.version.cuda}")
+    else:
+        log(INFO, f"[{phase}] dispositivo: CPU (--allow_cpu) — o treino será muito mais lento")
+
+
 def run_phase_body(cl, args, phase, splits=None):
     """Executa uma fase da avaliação no processo atual.
 
     Ponto ÚNICO de despacho de fases: o caminho isolado não reimplementa este `if` — o
     `_timevae_phase_wrapper` do ProcessExecutor chama exatamente esta função dentro do subprocesso,
     de modo que inline e isolado não podem divergir."""
+    log_device(args, phase)
     if phase == "optimize":
         return cl.optimize_generative_timevae(
             split="train", n_trials=args.n_trials, hpo_epochs=args.hpo_epochs,
@@ -394,6 +406,10 @@ def build_parser():
                              "sem arbitragem: tudo roda inline neste processo, como sempre. >= 1 "
                              "faz cada fase (HPO/TSTR/TRTS/baseline/plots) rodar num subprocesso "
                              "isolado sob GPULock, liberando a memória CUDA entre fases.")
+    parser.add_argument("--allow_cpu", action="store_true", default=False,
+                        help="Permite rodar sem CUDA. Sem esta flag, a ausência de GPU aborta a "
+                             "execução: no contêiner ela quase sempre é falha do runtime nvidia ou "
+                             "do driver, e o treino seguiria em silêncio, ordens de grandeza mais lento.")
     parser.add_argument("--lock_dir", type=str, default="/app/lock_dir",
                         help="Diretório dos arquivos de lock do GPULock. O default é o caminho do "
                              "Docker; para rodar fora do contêiner aponte para um diretório "
@@ -506,6 +522,13 @@ def parse_args(argv=None):
                          f"variantes antigas, use um commit anterior (ver CLAUDE.md).")
     for attr, value in GENERATOR_FIXED.items():
         setattr(args, attr, value)
+    # Só is_available() aqui (não cria contexto CUDA): com --gpu_slots o processo pai fica vivo
+    # esperando o lock, e um contexto aberto nele seguraria memória da GPU o tempo todo.
+    if not T.cuda.is_available() and not args.allow_cpu:
+        parser.error(
+            f"CUDA indisponível (torch {T.__version__}, compilado para CUDA {T.version.cuda}). "
+            "No contêiner, confira `runtime: nvidia`/nvidia-container-toolkit e se o driver do host "
+            "suporta essa versão do CUDA (`nvidia-smi`). Para rodar na CPU de propósito, passe --allow_cpu.")
     args.device = "cuda:0" if T.cuda.is_available() else "cpu"
     # `ClientLearning` lê o atributo `custom_seats` (grafia histórica), parseado da string 'NxL'.
     args.custom_seats = parse_custom_seas(args.custom_seas)
