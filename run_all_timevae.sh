@@ -5,13 +5,14 @@
 #
 #   bash run_all_timevae.sh -loc austin -gpu_slots 3
 #   bash run_all_timevae.sh -loc austin -gpu_slots 3 -mode baseline   # real -> real, sem gerador
+#   bash run_all_timevae.sh -loc sensy -gpu_slots 3 -models lstm       # Sensy (prepare_sensy.py antes)
 #
 # Cada modelo gera o seu docker-compose (generate_timevae_experiments.py) e sobe todos os
 # clientes juntos; quem limita a GPU e o GPULock, via -gpu_slots. O gerador e sempre o
 # mesmo (geracao condicional; as variantes antigas estao no historico do git, ver CLAUDE.md).
 #
 # Cada cliente tambem extrai a sua assinatura latente (etc/TimeVAE/<loc>/latents/); -no_latents
-# pula essa fase. O clustering dos clientes fica fora deste script.
+# pula essa fase. No Sensy ela vem desligada por padrao (-latents forca; ver CLAUDE.md). O clustering dos clientes fica fora deste script.
 
 TARGET_LOC=""
 MODELS=(rnn lstm gru)
@@ -26,7 +27,9 @@ MODE="both"
 R_BATCH_SIZE=""
 BATCH_SIZE=""
 LATENT_DIM=""
-LATENTS=true
+# Vazio = default do perfil do conjunto (Pecan: extrai; Sensy: não extrai). Ver DATASET_PROFILES.
+LATENTS=""
+FREQ=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -91,6 +94,14 @@ while [[ $# -gt 0 ]]; do
             LATENTS=false
             shift
             ;;
+        --latents|-latents)
+            LATENTS=true
+            shift
+            ;;
+        --freq|-freq)
+            FREQ="$2"
+            shift 2
+            ;;
         *)
             echo "[!] - Unknown argument: $1"
             exit 1
@@ -113,17 +124,17 @@ notify() {
 }
 
 if [[ -z "$TARGET_LOC" ]]; then
-    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [-models rnn lstm gru]"
+    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico|sensy> [-models rnn lstm gru]"
     echo "            [-mode both|TSTR|TRTS|baseline] [-seed 0] [-gpu_slots <n>] [-timevae_epochs <n>]"
     echo "            [-r_epochs <n>] [-r_batch_size <n>] [-batch_size <n>] [-latent_dim <n>] [-gen_holdout_days <n>]"
-    echo "            [-no_latents] [-no_plots] [-notify]"
+    echo "            [-no_latents|-latents] [-freq 15min] [-no_plots] [-notify]"
     exit 1
 fi
 
 case "$TARGET_LOC" in
-    austin|california|newyork|puertorico) ;;
+    austin|california|newyork|puertorico|sensy) ;;
     *)
-        echo "[!] - Unknown location '$TARGET_LOC'. Valid options: austin, california, newyork, puertorico"
+        echo "[!] - Unknown location '$TARGET_LOC'. Valid options: austin, california, newyork, puertorico, sensy"
         exit 1
         ;;
 esac
@@ -158,6 +169,12 @@ fi
 LATENT_ARGS=""
 if [[ "$LATENTS" == "false" ]]; then
     LATENT_ARGS="--no_latents"
+elif [[ "$LATENTS" == "true" ]]; then
+    LATENT_ARGS="--latents"
+fi
+FREQ_ARG=""
+if [[ -n "$FREQ" ]]; then
+    FREQ_ARG="--freq $FREQ"
 fi
 
 # Safety net: if the script gets interrupted mid-run, still tear down
@@ -183,7 +200,7 @@ for i in "${!MODELS[@]}"; do
         --timevae_epochs "$TIMEVAE_EPOCHS" --r_epochs "$R_EPOCHS" \
         --mode "$MODE" \
         --out "$COMPOSE_FILE" $HOLDOUT_ARG $PLOTS_ARG $R_BATCH_SIZE_ARG $BATCH_SIZE_ARG $LATENT_DIM_ARG \
-        $LATENT_ARGS
+        $LATENT_ARGS $FREQ_ARG
 
     if [[ ! -f "$COMPOSE_FILE" ]]; then
         echo "[!] - Expected compose file ${COMPOSE_FILE} was not generated. Skipping..."

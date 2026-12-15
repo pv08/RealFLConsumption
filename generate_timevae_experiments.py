@@ -10,9 +10,12 @@ FL — ver `generate_simulation.py`, que este módulo espelha.
 Sem `--filter_bs` o compose cobre TODOS os clientes da localidade
 (`get_available_clients_location`).
 
-O gerador é sempre o mesmo (CVAE: gera os 6 canais endógenos, condicionado em
-clima/calendário; peso por canal; hidden [50,100,200], batch 16) — o vencedor da investigação
-contra o repositório de referência. As variantes anteriores estão no histórico do git.
+O gerador é sempre o mesmo (CVAE: gera os canais endógenos, condicionado nos exógenos; peso por
+canal; hidden [50,100,200], batch 16) — o vencedor da investigação contra o repositório de
+referência. As variantes anteriores estão no histórico do git. O que muda por CONJUNTO DE DADOS
+(`DATASET_PROFILES`) são só os nomes dos canais e o default das assinaturas latentes:
+
+    python generate_timevae_experiments.py --loc sensy --gpu_slots 3     # Sensy (11 clientes)
 
 Além das avaliações, cada cliente extrai a sua assinatura latente com o mesmo gerador (fase
 `latent` do eval_timevae.py). O clustering dos clientes fica FORA deste fluxo: as assinaturas em
@@ -24,22 +27,45 @@ import yaml
 from argparse import ArgumentParser
 from logging import INFO
 
-from src.utils.functions import get_available_clients_location, mkdir_if_not_exists
+from src.dataset.sensy import ENDOGENOUS as SENSY_ENDOGENOUS
+from src.utils.functions import dataset_of, dataset_paths, get_available_clients_location, mkdir_if_not_exists
 from src.utils.logger import log
 
-CHANNEL_WT = "consumption=20,generation=5"
-# Canais endógenos do medidor: os únicos que faz sentido GERAR. Os outros 38 (30 de clima, 8 de
-# calendário) são exógenos ou determinísticos e entram como condicionamento.
-ENDOGENOUS = "consumption,generation,leg1v,leg2v,prev_consumption,consumption_change"
+# O que muda por conjunto de dados: os canais que o gerador MODELA (os endógenos do medidor; os
+# demais entram como condicionamento), o peso por canal e se a assinatura latente é extraída.
+DATASET_PROFILES = {
+    "pecanstreet": {
+        "channel_wt": "consumption=20,generation=5",
+        # Os outros 38 canais (30 de clima, 8 de calendário) são exógenos ou determinísticos.
+        "gen_channels": "consumption,generation,leg1v,leg2v,prev_consumption,consumption_change",
+        "latents": True,
+        "desc": ("Gerador condicional: modela os 6 canais endógenos, condicionado em clima/calendário "
+                 "(que vêm de janelas reais), com peso por canal e a arquitetura da referência."),
+    },
+    "sensy": {
+        # Não há `generation` no Sensy: citá-lo faria o channel_index falhar.
+        "channel_wt": "consumption=20",
+        # consumo, reativa, pico no slot e os derivados; os 7 de calendário condicionam.
+        "gen_channels": ",".join(SENSY_ENDOGENOUS),
+        # `calendar_week` assume `year` constante, mas o Sensy cobre 2022-2025: a assinatura
+        # semanal misturaria a semana N de anos diferentes. Desligada por padrão (--latents força).
+        "latents": False,
+        "desc": ("Gerador condicional: modela os 5 canais endógenos do medidor (consumo, reativa, "
+                 "pico, anterior, variação), condicionado só no calendário, com peso por canal e a "
+                 "arquitetura da referência."),
+    },
+}
 
-# As flags do gerador ficam EXPLÍCITAS em vez de herdadas dos defaults do eval_timevae.py: este
-# arquivo é o registro do que foi rodado, e herdar faria a configuração mudar em silêncio sempre
-# que um default mudasse.
-GENERATOR_FLAGS = ["--channel_wt", CHANNEL_WT,
+
+def generator_flags(profile: dict) -> list:
+    """As flags do gerador ficam EXPLÍCITAS em vez de herdadas dos defaults do eval_timevae.py:
+    este arquivo é o registro do que foi rodado, e herdar faria a configuração mudar em silêncio
+    sempre que um default mudasse."""
+    return ["--channel_wt", profile["channel_wt"],
             "--hidden_dims", "50", "100", "200", "--batch_size", "16",
-            "--gen_channels", ENDOGENOUS, "--cond_dim", "32"]
-GENERATOR_DESC = ("Gerador condicional: modela os 6 canais endógenos, condicionado em clima/calendário "
-           "(que vêm de janelas reais), com peso por canal e a arquitetura da referência.")
+            "--gen_channels", profile["gen_channels"], "--cond_dim", "32"]
+
+
 BASELINE_DESC = "BASELINE: treino centralizado local do cliente (real -> real); nenhum gerador é treinado."
 
 
@@ -69,9 +95,10 @@ def build_service(cid, args, build=False):
         command = []
     else:
         # Um --batch_size do usuário SUBSTITUI o 16 fixo (em vez de ser acrescentado depois dele).
-        command = list(GENERATOR_FLAGS)
+        command = generator_flags(DATASET_PROFILES[dataset_of(args.loc)])
         if args.batch_size:
             command[command.index("--batch_size") + 1] = str(args.batch_size)
+    data_path, test_path = dataset_paths(args.loc, args.freq)
     service = {
         "image": "timevae-eval-img",
         # Sem o modelo no nome, como os fl_client_<cid> da simulação: o compose de outro modelo
@@ -98,8 +125,8 @@ def build_service(cid, args, build=False):
             "--loc", args.loc,
             "--filter_bs", str(cid),
             "--model_name", args.model_name,
-            "--data_path", f"dataset/pecanstreet/15min/{args.loc}/train/",
-            "--test_path", f"dataset/pecanstreet/15min/{args.loc}/test/",
+            "--data_path", data_path,
+            "--test_path", test_path,
             "--mode", args.mode,
             "--timevae_epochs", str(args.timevae_epochs),
             "--r_epochs", str(args.r_epochs),
@@ -148,8 +175,14 @@ def main():
     parser.add_argument("--plots", action="store_true", default=True)
     parser.add_argument("--no_plots", dest="plots", action="store_false",
                         help="Pula os gráficos (mais rápido; o t-SNE é O(n²)).")
-    parser.add_argument("--no_latents", dest="latents", action="store_false", default=True,
+    parser.add_argument("--no_latents", dest="latents", action="store_false", default=None,
                         help="Não extrai a assinatura latente.")
+    parser.add_argument("--latents", dest="latents", action="store_true",
+                        help="Extrai a assinatura latente mesmo onde o perfil do conjunto a desliga "
+                             "(Sensy: as semanas de anos diferentes se misturam).")
+    parser.add_argument("--freq", type=str, default="15min",
+                        help="Resolução dos dados (só o Sensy tem outras além de 15min; ver "
+                             "prepare_sensy.py --freq).")
     parser.add_argument("--min_week_windows", type=int, default=336,
                         help="Mínimo de janelas para uma semana entrar na assinatura semanal.")
     parser.add_argument("--out", type=str, default=None,
@@ -159,6 +192,11 @@ def main():
     if args.mode == "baseline" and args.latent_dim is not None:
         log(INFO, f"--latent_dim {args.latent_dim} ignorado: --mode baseline não treina gerador.")
         args.latent_dim = None
+    profile = DATASET_PROFILES[dataset_of(args.loc)]
+    if args.latents is None:
+        args.latents = profile["latents"]
+        if not args.latents:
+            log(INFO, f"Assinaturas latentes desligadas por padrão em {args.loc} (use --latents para forçar).")
     if args.mode == "baseline":
         args.latents = False       # baseline não treina gerador: não há latente
     cids = args.filter_bs or get_available_clients_location(args.loc)
@@ -187,7 +225,7 @@ def main():
         % (args.out, args.out)
     )
     header += "".join(f"#   {name}\n" for name in output_names(args))
-    header += f"#   {BASELINE_DESC if args.mode == 'baseline' else GENERATOR_DESC}\n"
+    header += f"#   {BASELINE_DESC if args.mode == 'baseline' else profile['desc']}\n"
 
     with open(args.out, "w") as f:
         f.write(header)

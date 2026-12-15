@@ -204,6 +204,26 @@ bash run_all_timevae.sh -loc austin -gpu_slots 3 [-models rnn lstm gru] [-mode b
 
 Unlike the FL script it **cannot** use `--exit-code-from` / `--abort-on-container-exit`: there is no coordinator service like `fl-server`, just N sibling clients, and either flag would tear down the other 24 as soon as the first finished. `docker compose up` therefore exits 0 even when a client failed, so the script collects the per-container exit codes afterwards (`compose ps -aq | xargs docker inspect -f '{{.Name}} {{.State.ExitCode}}'`) and reports `FAILED (n)` with the offending container names.
 
+#### Sensy dataset (`dataset/sensy/`, branch `feature/sensy-dataset`)
+
+A second dataset for the **generative** TimeVAE evaluation only (not the FL simulation). One site — a commercial kitchen in Portugal (local wall-clock time) — with a 3-phase main meter (`aggregated.csv.zst`) and 13 sub-meters (`appliances/NN_Name.csv.zst`), sampled every **~2 s** from 2022-08 to 2025-05 (~61 GB uncompressed). Columns: `Timestamp` + I/V/P/Q/S/PF per phase + `P_Total, Q_Total, S_Total, PF_Total`; single-phase loads have P2/P3 = NaN. The model and `eval_timevae.py` are unchanged: an adapter (`src/dataset/sensy.py`) produces the same `.npy` + metadata contract, and everything else is flags.
+
+```bash
+python prepare_sensy.py --stage cache --jobs 5     # raw -> dataset/sensy/cache/{cid}_1min.pkl + {cid}_rawstats.json (~5 min/file, once)
+python prepare_sensy.py --stage all                # cache -> dataset/sensy/15min/{train,test}/ CSV + .npy (~30 s)
+python generate_timevae_experiments.py --loc sensy --gpu_slots 3   # or: bash run_all_timevae.sh -loc sensy -gpu_slots 3 -models lstm
+```
+
+- **Clients (`--loc sensy`, `SENSY_CLIENTS`): 11** — cid 0 = main meter, loads by file prefix (1, 3, 4, 5, 6, 9, 10, 11, 12, 13). **Excluded** (`SENSY_EXCLUDED`, still in the cache/notebook): 2 AC_2 (no data after 2024-04-20), 7/8 Iluminação_2/3 (~99% zero). cids are ints because `Processing.read_data` does `int(filter_data)`.
+- **Channels (12):** endogenous (modelled) `consumption` (mean P_Total, kW), `reactive` (kvar), `peak_consumption` (max 2-s P in the slot), `prev_consumption`, `consumption_change`; context = calendar only (`year, month, day, hour, minute, day_of_week, week_of_year`; no weather, by decision). `generate_timevae_experiments.DATASET_PROFILES` holds the per-dataset `--gen_channels`/`--channel_wt` (`consumption=20`: the Pecan default names `generation`, which does not exist here and would make `channel_index` fail).
+- **Glitch rule (cache):** `P > S` on a phase is **not** a glitch — fast-cycling loads make P ~1.2× S in ~16% of phase-2 samples, and dropping them biased the mean down ~2.7%. Only isolated spikes are dropped: `P_phase > 2·max(S_phase at t-1, t, t+1) + 500 W` (~0.002% of samples; removes the 125 kW spike of 2023-01-20).
+- **DST:** spring-forward leaves a 1-h hole (interpolated in E3); on fall-back the two passes of 01:00–02:00 are **interleaved** under the same wall-clock seconds (no backward jump), so they cannot be separated — the 1-min mean averages both hours and `n_samples` doubles.
+- **Gaps:** ≤ `--max_interp` (1 h) interpolated; longer ones dropped as rows (4 cuts, ~384 windows cross one), like Pecan.
+- **Split:** test = last `--test_days` (28) days, in its own file; the rest goes through `Processing` with **`--val_end 1.0`** (see the `to_train_val` gotcha below). ~74.4k train / ~18.5k val / 2,548 test windows per client.
+- **Latents are off by default for sensy** (`--latents` forces): `calendar_week` assumes a constant `year`, and Sensy spans 2022–2025, so weekly signatures would mix week N of different years.
+- **Exploration notebook:** `sensy_exploracao.ipynb` (reads only the cache): two services a day (lunch 10–16 h, dinner 18–24 h), Saturday = weekdays, **Sunday lunch only**; ACF at 7 days > 1 day (the 96-step window does not see the week — only `day_of_week` does); Piso_1 is floor heating (winter), AC_1 summer AC; the site was closed 2023-09-02..10-05 (kept in training, by decision); sub-meters cover only **~69%** of the main meter's energy; most loads are zero-inflated (57–86% off).
+- **Future steps:** main meter conditioned on the loads (loads as channels, plus an unmetered-residual channel); (year, week) signatures; 5/1-min `--freq`; segment-aware windows.
+
 ### Aggregation (`src/base/aggregation_strategy.py`, `src/utils/aggregation_functions.py`)
 
 `Aggregator.aggregate(weights_list, current_model)` dispatches on `self.alg`. Weighted/simple/median variants are stateless; `fedadagrad`, `fedyogi`, `fedadam`, `fedavgm` are **stateful** — they persist momentum/variance vectors (`m_t`, `v_t`, `momentum_vector`) on the `Aggregator` instance across rounds. `fedprox` uses plain FedAvg aggregation on the server; its proximal `mu` term is applied **client-side** in `ClientLearning.train`.
@@ -234,6 +254,7 @@ With `--optimize_clients`, the server keeps a **per-client Optuna study** (`stud
 
 These are things that will bite during new implementations — verify against the code before relying on them:
 
+- **`Processing.to_train_val` drops the last ~10% of a single-cid train file.** Validation is `[80% : ~90%]` (`int(len(df) * (1.1 - .2))`) — a leftover from when the test set was the tail of the same file. Pecan Street still does this (kept bit-for-bit; its `.npy` were verified identical after the change). `--val_end` (`migrate_data_numpy.py`, `args.val_end`) overrides it; Sensy passes `1.0`. `migrate_data_numpy.py` now writes to `--data_path`/`--test_path` (it used to hardcode `dataset/pecanstreet/15min/<loc>/`; every existing caller passes those same paths).
 - **`fednova` is broken via CLI.** `Aggregator.aggregate()` matches the key `"fednova_aggregate"`, but `get_params()`/`__repr__()` use `"fednova"`. Passing `--aggregation fednova` silently returns empty weights; passing `fednova_aggregate` raises `NotImplementedError` in `__repr__`. Fix the key mismatch before using FedNova.
 - **Aggregator hyperparameters are initialized as a side effect of `__repr__()`.** `self.mu/rho/beta_1/eta/tau/...` are only set inside `Aggregator.__repr__`. It works today only because `FLServerState.__init__` logs `repr(self.aggr_strategy)` at startup. Do **not** remove that log call, or move the assignments into `__init__`, or stateful aggregators will `AttributeError` in `aggregate()`.
 - **`weekly-representativeness` is now wired end-to-end** (branch `feature/timevae-selection`). The server sends `latent_mode="weekly"` at `INITIAL_EVAL`, the client's `get_latent_space(..., mode="weekly", samples_per_week=...)` emits a per-week dict `{"week_N": vector}`, and `TimeVAEWeeklyRepresentativeSelection.select()` indexes it (clamping `week_idx` to the max available week). See "TimeVAE selection — end-to-end flow" above. A client whose data yields fewer weeks than a given round's window is skipped for that window; if too few remain it still falls back to random.

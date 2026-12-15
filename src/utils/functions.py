@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 from logging import INFO
 from datetime import datetime
 from src.utils.logger import log
+from src.dataset.sensy import SENSY_CLIENTS, client_dirs
 from src.models.rnn import RNN
 from src.models.lstm import LSTM
 from src.models.gru import GRU
@@ -31,13 +32,32 @@ def get_available_clients_location(loc: str="austin"):
         "austin": [8156, 2335, 9922, 3039, 4031, 8386, 7951, 3538, 9160, 5746, 1642, 6139, 2361, 3456, 9019, 661, 2818, 7800, 7536, 4767, 8565, 4373, 7901, 7719, 9278],
         "california": [8342, 7114, 7062, 6547, 8733, 9612, 9836, 9775, 4495, 9213, 4934, 2606, 8061, 3687, 1731, 3938, 1450, 1524, 3864, 203, 5938, 6377, 8574],
         "newyork": [1417, 142, 3000, 3996, 4550, 2096, 5058, 387, 2318, 5997, 5982, 914, 4283, 3700, 3517, 3488, 27, 5587, 1240, 2358, 558, 5679, 1222, 950, 9053],
-        "puertorico": [8235,3835,7667,3987,11386,10887,6056,939,4046,11126,10826,1092,1286,1245,7778,2006,2159,11933,2921,8997,371,9911,4204,4749,6406]
+        "puertorico": [8235,3835,7667,3987,11386,10887,6056,939,4046,11126,10826,1092,1286,1245,7778,2006,2159,11933,2921,8997,371,9911,4204,4749,6406],
+        # Sensy: um único local; cid 0 = medidor geral, os demais = submedidores pelo prefixo do
+        # arquivo. Iluminação_2/3 e AC_2 ficam de fora (ver SENSY_EXCLUDED).
+        "sensy": list(SENSY_CLIENTS),
     }
     try:
         cids = localities[loc]
     except:
-        raise ValueError(f"Location not exist. Try austin, california, newyork or puertorico.")
+        raise ValueError(f"Location not exist. Try {', '.join(localities)}.")
     return cids
+
+
+def dataset_of(loc: str) -> str:
+    """Conjunto de dados de uma localidade: 'sensy' ou 'pecanstreet' (as quatro regiões)."""
+    return "sensy" if loc == "sensy" else "pecanstreet"
+
+
+def dataset_paths(loc: str, freq: str = "15min") -> Tuple[str, str]:
+    """(data_path, test_path) dos .npy/metadata de uma localidade, com a barra final que os
+    scripts esperam. Pecan Street: dataset/pecanstreet/15min/<loc>/{train,test}/ (só 15 min);
+    Sensy: dataset/sensy/<freq>/{train,test}/ (gerado por prepare_sensy.py)."""
+    if dataset_of(loc) == "sensy":
+        return client_dirs(freq)
+    if freq != "15min":
+        raise ValueError(f"Pecan Street only exists at 15min (got freq={freq!r}).")
+    return f"dataset/pecanstreet/15min/{loc}/train/", f"dataset/pecanstreet/15min/{loc}/test/"
 
 def get_model(model: str, input_dim: int, out_dim: int, lags: int = 10, device:str = 'cpu'):
     if model == "rnn":
