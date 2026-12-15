@@ -165,7 +165,15 @@ class Data(ABC):
             return train_data, val_data
         return train_data
 
-    def to_train_val(self, df: pd.DataFrame, train_size: float=.8, identifier: str='cid'):
+    def to_train_val(self, df: pd.DataFrame, train_size: float=.8, identifier: str='cid',
+                     val_end: Optional[float]=None):
+        """Split cronológico treino/validação.
+
+        Com um único cid, a validação vai de `train_size` até `val_end` (fração do arquivo). O
+        default (None) mantém o corte histórico em ~90%, que descarta os últimos ~10% do arquivo
+        de treino (resquício de quando o teste era o final da própria série), para que a Pecan
+        Street continue bit a bit igual. Conjuntos com teste em arquivo separado (Sensy) passam
+        `val_end=1.0` e não perdem esse trecho."""
         if df[identifier].nunique() != 1:
             train_data, val_data = [], []
             for area in df[identifier].unique():
@@ -193,7 +201,8 @@ class Data(ABC):
         else:
             num_samples_train = math.ceil(train_size * len(df))
             train_data = df[:num_samples_train]
-            val_data = df[num_samples_train: int(len(df) * (1.1 - .2))]
+            end = int(len(df) * (1.1 - .2)) if val_end is None else int(len(df) * val_end)
+            val_data = df[num_samples_train: end]
             # test_data = df[int(len(df) * (1.0 - .1)):]
 
             log(INFO, f"\tTotal number of samples:  {len(df)}")
@@ -571,7 +580,7 @@ class Processing(Data):
         self.df = self.read_data(filter_data=filter_bs, peek=peek)
         self.df = self.handle_nans(train_data=self.df, identifier=self.args.identifier)
 
-        train_data, val_data = self.to_train_val(self.df)
+        train_data, val_data = self.to_train_val(self.df, val_end=getattr(self.args, "val_end", None))
 
 
         if self.args.outlier_detection is not None:

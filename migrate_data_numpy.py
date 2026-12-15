@@ -7,23 +7,13 @@ from src.utils.logger import log
 from bson.binary import Binary
 
 
-
-def main():
-    def save_batch(X, y, _type: str, _id: str, loc: str):
-        if _type in ["train", "val"]:
-            path = f"dataset/pecanstreet/15min/{loc}/train/"
-            np.save(f"{path}/{_id}-{_type}-X.npy", X)
-            np.save(f"{path}/{_id}-{_type}-y.npy", y)
-        elif _type == "test":
-            path = f"dataset/pecanstreet/15min/{loc}/test/"
-            np.save(f"{path}/{_id}-{_type}-X.npy", X)
-            np.save(f"{path}/{_id}-{_type}-y.npy", y)
-        log(INFO, f"Saved {path} - X Shape: {X.shape} - y Shape: {y.shape}")
-
+def build_parser() -> ArgumentParser:
     parser = ArgumentParser()
     parser.add_argument("--mongo_uri", type=str, default='mongodb://localhost:27017')
     parser.add_argument("--model_name", type=str, default='lstm')
     parser.add_argument("--loc", type=str, default='austin')
+    # Os .npy e o metadata de treino/validação são gravados em --data_path e os de teste em
+    # --test_path, ao lado dos CSVs que os originam.
     parser.add_argument("--data_path", type=str, default='dataset/pecanstreet/15min/austin/train/')
     parser.add_argument("--test_path", type=str, default='dataset/pecanstreet/15min/austin/test/')
     parser.add_argument("--test_size", type=float, default=0.2)
@@ -35,8 +25,21 @@ def main():
     parser.add_argument("--x_scaler", type=str, default='minmax')
     parser.add_argument("--y_scaler", type=str, default='minmax')
     parser.add_argument("--outlier_detection", type=any, default=None)
-    
-    args = parser.parse_args()
+    parser.add_argument("--val_end", type=float, default=None,
+                        help="Fim da validação como fração do arquivo de treino (ver "
+                             "Processing.to_train_val). Default: o corte histórico em ~90%%.")
+    return parser
+
+
+def save_batch(X, y, _type: str, _id, args):
+    path = args.data_path if _type in ["train", "val"] else args.test_path
+    np.save(f"{path}/{_id}-{_type}-X.npy", X)
+    np.save(f"{path}/{_id}-{_type}-y.npy", y)
+    log(INFO, f"Saved {path} - X Shape: {X.shape} - y Shape: {y.shape}")
+
+
+def migrate(args):
+    """CSV -> .npy + metadata de um cliente (`args.filter_bs`)."""
     log(INFO, f"Migrating {args.filter_bs} data to Numpy")
     print(args)
     processing = Processing(args=args, data_path=args.data_path)
@@ -57,13 +60,18 @@ def main():
         "num_val_samples": len(X_val)
     }
 
-    with open(f"dataset/pecanstreet/15min/{args.loc}/train/{args.filter_bs}_metadata.pkl", "wb") as f:
+    with open(f"{args.data_path}/{args.filter_bs}_metadata.pkl", "wb") as f:
         pickle.dump(meta_obj, f)
 
-    save_batch(X_train, y_train, "train", args.filter_bs, loc=args.loc)
-    save_batch(X_val, y_val, "val", args.filter_bs, loc=args.loc)
-    save_batch(X_test, y_test, "test", args.filter_bs, loc=args.loc)
+    save_batch(X_train, y_train, "train", args.filter_bs, args)
+    save_batch(X_val, y_val, "val", args.filter_bs, args)
+    save_batch(X_test, y_test, "test", args.filter_bs, args)
     log(INFO, f"Migration for {args.filter_bs}'s data from {args.loc} finished")
+    return meta_obj
+
+
+def main():
+    migrate(build_parser().parse_args())
 
 
 if "__main__" == __name__:
