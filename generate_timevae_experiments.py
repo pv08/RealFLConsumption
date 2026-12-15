@@ -58,7 +58,12 @@ def output_names(args):
     return names
 
 
-def build_service(cid, args):
+def build_service(cid, args, build=False):
+    """`build=True` só no primeiro serviço: os demais apenas referenciam a imagem. Se todos
+    tivessem `build:`, o `up --build` abriria um alvo de build por cliente e cada um extrairia a
+    camada de ~7 GB do pip em paralelo no snapshotter do containerd (o compartilhamento de camadas
+    só vale depois de extraídas) — 25 cópias simultâneas esgotam o disco ("no space left on
+    device"). É o mesmo arranjo do generate_simulation.py (só o fl-server tem `build:`)."""
     if args.mode == "baseline":
         # Sem gerador: as flags dele não mudam nada e só poluiriam as colunas do CSV.
         command = []
@@ -67,8 +72,7 @@ def build_service(cid, args):
         command = list(GENERATOR_FLAGS)
         if args.batch_size:
             command[command.index("--batch_size") + 1] = str(args.batch_size)
-    return {
-        "build": {"context": ".", "dockerfile": "Dockerfile.timevae"},
+    service = {
         "image": "timevae-eval-img",
         "container_name": f"timevae-{args.loc}-{args.model_name}-{cid}",
         "runtime": "nvidia",
@@ -106,6 +110,9 @@ def build_service(cid, args):
           + (["--min_week_windows", str(args.min_week_windows)] if args.latents else ["--no_latents"]),
         "command": command,
     }
+    if build:
+        service = {"build": {"context": ".", "dockerfile": "Dockerfile.timevae"}, **service}
+    return service
 
 
 def main():
@@ -159,7 +166,7 @@ def main():
     # `up`, senão o Docker o cria como root e o processo do contêiner não consegue escrever.
     mkdir_if_not_exists("lock_dir")
 
-    services = {f"tv-{cid}": build_service(cid, args) for cid in cids}
+    services = {f"tv-{cid}": build_service(cid, args, build=(i == 0)) for i, cid in enumerate(cids)}
 
     header = (
         "# GERADO POR generate_timevae_experiments.py — NÃO EDITE À MÃO.\n"

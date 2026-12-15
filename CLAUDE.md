@@ -188,6 +188,8 @@ python generate_timevae_experiments.py --loc austin --model_name lstm --seed 0 -
 docker compose -f docker-compose.timevae.austin.lstm.yml up --build
 ```
 
+Only the **first** service carries `build:`; the rest reference `image: timevae-eval-img` (as `generate_simulation.py` does with `fl-server`). Giving every service `build:` makes `up --build` open one build target per client, each unpacking the ~7.7 GB pip layer in parallel (containerd shares layers only after extraction) — that exhausted the disk (`no space left on device`, fixed 2026-12-15).
+
 Omitting `--filter_bs` covers **every** client of the location (`get_available_clients_location`); pass a list (`--filter_bs 661 8156`) to restrict it. Every service mounts the same host `./lock_dir` so the `flock` is genuinely cross-container, and gets `--gpu_slots` — so `--gpu_slots 3` means at most 3 of the 25 containers train at once. All clients start in parallel; the lock, not the container count, bounds GPU concurrency. Output file is `docker-compose.timevae.<loc>.<model>.yml`.
 
 `run_all_timevae.sh` is the batch driver, in the mold of `run_all_models.sh` (same arg parsing, `.env` sourcing, `--notify`, `trap cleanup EXIT`): it sweeps models, generating and running one compose each. The generator and signatures do not depend on the regressor, so the 2nd/3rd model of the sweep reload the generators from cache and rewrite the same latent files.
