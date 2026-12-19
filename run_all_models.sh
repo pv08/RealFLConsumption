@@ -75,6 +75,16 @@ esac
 echo "[!] - Target location: $TARGET_LOC"
 echo "[!] - Epochs: $EPOCHS | Clients per round: $CLIENTS_PER_ROUND | Max rounds: $MAX_ROUNDS | GPU slots: $GPU_SLOTS"
 
+# Fail fast: with -notify but no webhook, every notification used to be dropped silently.
+# The start message also confirms right away that the webhook works.
+if [[ "$NOTIFY" == "true" ]]; then
+    if ! python3 -m src.utils.notifier --check; then
+        echo "[!] - -notify was passed but NOTIFY_WEBHOOK_URL is not set (environment or .env). Aborting."
+        exit 1
+    fi
+    notify "FL batch started for ${TARGET_LOC}: epochs ${EPOCHS}, clients/round ${CLIENTS_PER_ROUND}, max rounds ${MAX_ROUNDS}" || echo "[!] - WARNING: start notification failed (see error above)."
+fi
+
 # Seed pattern: <fraction><epochs><fl_rounds> concatenated (fraction=clients_per_round,
 # fl_rounds=max_rounds), plus the model index so each model keeps a distinct seed.
 # e.g. clients_per_round=5, epochs=200, max_rounds=10 -> base 520010 -> rnn=520010, lstm=520011, gru=520012.

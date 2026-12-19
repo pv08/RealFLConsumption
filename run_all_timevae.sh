@@ -138,6 +138,16 @@ echo "[!] - Target location: $TARGET_LOC"
 echo "[!] - Models: ${MODELS[*]} | Mode: $MODE | Seed: $SEED"
 echo "[!] - GPU slots: $GPU_SLOTS | TimeVAE epochs: $TIMEVAE_EPOCHS | Regressor epochs: $R_EPOCHS | latent_dim: ${LATENT_DIM:-default}"
 
+# Fail fast: with -notify but no webhook, every notification used to be dropped silently.
+# The start message also confirms right away that the webhook works.
+if [[ "$NOTIFY" == "true" ]]; then
+    if ! python3 -m src.utils.notifier --check; then
+        echo "[!] - -notify was passed but NOTIFY_WEBHOOK_URL is not set (environment or .env). Aborting."
+        exit 1
+    fi
+    notify "TimeVAE batch started for ${TARGET_LOC}: models ${MODELS[*]}, mode ${MODE}, latent_dim ${LATENT_DIM:-default}" || echo "[!] - WARNING: start notification failed (see error above)."
+fi
+
 TOTAL=${#MODELS[@]}
 RESULTS=()
 HOLDOUT_ARG=""
