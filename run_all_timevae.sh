@@ -5,6 +5,7 @@
 #
 #   bash run_all_timevae.sh -loc austin -gpu_slots 3
 #   bash run_all_timevae.sh -loc austin -gpu_slots 3 -mode baseline   # real -> real, sem gerador
+#   bash run_all_timevae.sh -loc austin -gpu_slots 3 -models lstm -mode latent -latent_dim 2 8 16 32 64 96  # so extrai os .pkl latentes (treina o gerador se faltar)
 #
 # Cada modelo gera o seu docker-compose (generate_timevae_experiments.py) e sobe todos os
 # clientes juntos; quem limita a GPU e o GPULock, via -gpu_slots. O gerador e sempre o
@@ -84,8 +85,13 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --latent_dim|-latent_dim)
-            LATENT_DIM="$2"
-            shift 2
+            # Aceita lista: -latent_dim 2 8 16 32 64 96 (cada contêiner roda os ld em sequência)
+            shift
+            LATENT_DIM=""
+            while [[ $# -gt 0 && "$1" != -* ]]; do
+                LATENT_DIM="$LATENT_DIM $1"
+                shift
+            done
             ;;
         --no_latents|-no_latents)
             LATENTS=false
@@ -114,8 +120,8 @@ notify() {
 
 if [[ -z "$TARGET_LOC" ]]; then
     echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [-models rnn lstm gru]"
-    echo "            [-mode both|TSTR|TRTS|baseline] [-seed 0] [-gpu_slots <n>] [-timevae_epochs <n>]"
-    echo "            [-r_epochs <n>] [-r_batch_size <n>] [-batch_size <n>] [-latent_dim <n>] [-gen_holdout_days <n>]"
+    echo "            [-mode both|TSTR|TRTS|baseline|latent] [-seed 0] [-gpu_slots <n>] [-timevae_epochs <n>]"
+    echo "            [-r_epochs <n>] [-r_batch_size <n>] [-batch_size <n>] [-latent_dim <n> ...] [-gen_holdout_days <n>]"
     echo "            [-no_latents] [-no_plots] [-notify]"
     exit 1
 fi

@@ -251,7 +251,9 @@ def run_latent(cl, args):
     Produtos:
       - `etc/TimeVAE/<loc>/latents/<cid>{run_suffix}_ld<d>.pkl`: assinaturas `fixed` e `weekly`,
         o `z_mean` por janela com a semana do calendário de cada uma (para reagregar sem retreinar)
-        e a config do checkpoint;
+        e a config do checkpoint; e, para o clustering à moda da referência, o `z_mean` das
+        janelas do DIA DE TESTE (codificadas por este gerador de treino), `y_true`/`y_generated`
+        do teste e `--latent_x_samples` janelas de treino reais/reconstruídas (`x_true`/`x_generated`);
       - `etc/TimeVAE/<loc>/results/latent/<cid>{run_suffix}_LATENT_metrics_ld<d>.csv`: dimensões
         ativas, KL, reconstrução do consumo dentro e fora da amostra e o efeito do z na saída —
         o alarme de colapso posterior, que não aparece nas métricas de reconstrução.
@@ -295,6 +297,18 @@ def run_latent(cl, args):
     cons_out = to_kw(out[:, :, cons], cl.y_scaler).reshape(n_ctx, n_z, -1)
     z_effect = float(cons_out.std(axis=1).mean() / to_kw(W[:, :, cons], cl.y_scaler).std())
 
+    # --- produtos do clustering da referência (FederatedLearning-Consumption-Forecasting) ----
+    # Lá, cada cliente era descrito pelo latente das janelas do DIA DE TESTE, codificadas pelo
+    # gerador de treino; `y_true`/`y_generated` e `x_true`/`x_generated` alimentavam as figuras.
+    # Aqui: z_mean (determinístico) no lugar do z amostrado; y no passo previsto (num_lags) das
+    # janelas de 97 passos, em escala; x em janelas ESPAÇADAS ao longo do treino (a referência
+    # pegava as primeiras, que com stride 1 são quase a mesma janela).
+    test_z_mean, test_z_log_var = cl.generative_latents(gen, W_test)
+    rec_test = reconstruct_windows(cl, gen, W_test)
+    x_idx = np.unique(np.linspace(0, len(W) - 1, min(args.latent_x_samples, len(W))).astype(int))
+    x_true = W[x_idx]
+    x_generated = reconstruct_windows(cl, gen, x_true)
+
     # --- gravação ---------------------------------------------------------------------------
     suffix = f'{run_suffix(args)}_ld{args.latent_dim}'
     lat_dir = f'etc/TimeVAE/{args.loc}/latents'
@@ -305,7 +319,18 @@ def run_latent(cl, args):
                "seed": args.seed, "config": gen.gen_config, "ckpt": gen.ckpt_path,
                "fixed": fixed, "weekly": weekly,
                "z_mean": z_mean.astype(np.float32), "week_of_year": weeks,
-               "min_week_windows": args.min_week_windows}
+               "min_week_windows": args.min_week_windows,
+               # Dia de teste, na ordem temporal das janelas (assinatura `test_curve` da referência).
+               "test_z_mean": test_z_mean.astype(np.float32),
+               "test_z_log_var": test_z_log_var.astype(np.float32),
+               "test_week_of_year": cl.calendar_week(W_test),
+               "y_true": W_test[:, args.num_lags, cons].astype(np.float32),
+               "y_generated": rec_test[:, args.num_lags, cons].astype(np.float32),
+               # Janelas de treino reais e reconstruídas (figuras PCA/t-SNE real × gerado).
+               "x_idx": x_idx, "x_true": x_true.astype(np.float32),
+               "x_generated": x_generated.astype(np.float32),
+               "cons_idx": int(cons), "num_lags": int(args.num_lags),
+               "y_scaler": cl.y_scaler}
     pkl_path = f'{lat_dir}/{args.filter_bs}{suffix}.pkl'
     with open(pkl_path, "wb") as f:
         pickle.dump(payload, f)
@@ -484,6 +509,10 @@ def build_parser():
     parser.add_argument("--min_week_windows", type=int, default=336,
                         help="Mínimo de janelas para uma semana do calendário entrar na assinatura "
                              "semanal (336 = meia semana a 15 min); semanas parciais ficam de fora.")
+    parser.add_argument("--latent_x_samples", type=int, default=100,
+                        help="Janelas de treino (espaçadas) gravadas reais e reconstruídas no .pkl "
+                             "da fase latent, para as figuras PCA/t-SNE real × gerado do clustering "
+                             "(100 = o max_samples da referência).")
 
     # Diagnóstico
     parser.add_argument("--plots", action="store_true",

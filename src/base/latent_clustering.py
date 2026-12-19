@@ -1,7 +1,10 @@
-"""Clustering OFFLINE das assinaturas latentes dos clientes — biblioteca, sem ponto de entrada.
+"""Clustering OFFLINE das assinaturas latentes dos clientes.
 
 O fluxo de treino (eval_timevae.py / generate_timevae_experiments.py) só treina e extrai; o
-clustering ficou para depois. Uso, quando for a hora:
+clustering fica fora dele. O ponto de entrada é `cluster_latents.py` (raiz do repositório), que
+reproduz os produtos do repositório de referência (FederatedLearning-Consumption-Forecasting:
+`timevae_generate_latents.py` + `clustering.py` + notebooks) com `build_signatures`,
+`evaluate_latent_dim` e `committee_payload`, abaixo. Uso das funções por janela semanal:
 
     from src.base import latent_clustering as lc
     payloads, config = lc.load_latents("austin", latent_dim=8)        # suffix="_h30" etc.
@@ -227,3 +230,137 @@ def save_outputs(loc, mode, tag, rows, windows, summary, meta):
         json.dump({**meta, "mode": mode, "summary": summary, "windows": windows}, f, indent=2,
                   default=lambda o: o.item() if hasattr(o, "item") else str(o))
     return csv_path, json_path
+
+
+# ----------------------------------------------------------------------
+# Clustering fixo à moda do repositório de referência (ver cluster_latents.py)
+# ----------------------------------------------------------------------
+# Campos do .pkl da fase `latent` que cada assinatura exige (os `test_*` só existem em .pkl
+# gravados depois de 19/12/2026; os antigos precisam de `eval_timevae.py --mode latent`).
+SIGNATURE_FIELDS = {
+    "test_curve": ("test_z_mean",),
+    "test_full": ("test_z_mean",),
+    "weekly_concat": ("weekly",),
+    "fixed": ("fixed",),
+}
+
+
+def build_signatures(payloads, kind):
+    """{cid: vetor} da assinatura `kind`, mais {cid: motivo} dos clientes descartados.
+
+    - `test_curve` (a da referência): z_mean das janelas do DIA DE TESTE, codificadas pelo gerador
+      de treino, com média sobre as dimensões latentes — um escalar por janela, ~95 valores. A
+      referência fazia `z.mean(dim=1)` sobre o z AMOSTRADO; aqui é o z_mean (determinístico).
+    - `test_full`: as mesmas janelas sem a média sobre as dimensões (95 × d valores).
+    - `weekly_concat`: médias semanais (dados de treino) concatenadas, nas semanas comuns a todos.
+    - `fixed`: média global de z_mean (≈0 por causa do KL — ver CLAUDE.md).
+
+    Cliente com NaN/inf é descartado (o `failed_cids` da referência). Comprimentos diferentes
+    entre clientes (dias de teste de tamanhos distintos) abortam: não há distância entre eles."""
+    if kind not in SIGNATURE_FIELDS:
+        raise ValueError(f"Assinatura '{kind}' desconhecida. Opções: {sorted(SIGNATURE_FIELDS)}")
+    failed = {}
+    usable = {}
+    for cid, p in payloads.items():
+        missing = [f for f in SIGNATURE_FIELDS[kind] if f not in p]
+        if missing:
+            failed[cid] = (f"campos {missing} ausentes no .pkl (gravado antes da E1) — rode "
+                           f"eval_timevae.py --mode latent para este cliente")
+        else:
+            usable[cid] = p
+
+    sigs = {}
+    if kind == "weekly_concat" and usable:
+        keys = week_keys({c: p["weekly"] for c, p in usable.items()})
+        for cid, p in usable.items():
+            sigs[cid] = np.concatenate([np.asarray(p["weekly"][k]) for k in keys])
+    else:
+        for cid, p in usable.items():
+            if kind == "test_curve":
+                sigs[cid] = np.asarray(p["test_z_mean"]).mean(axis=1)
+            elif kind == "test_full":
+                sigs[cid] = np.asarray(p["test_z_mean"]).ravel()
+            else:
+                sigs[cid] = np.asarray(p["fixed"])
+
+    for cid in list(sigs):
+        if not np.all(np.isfinite(sigs[cid])):
+            failed[cid] = "assinatura com NaN/inf"
+            del sigs[cid]
+    lengths = {len(v) for v in sigs.values()}
+    if len(lengths) > 1:
+        by_len = {}
+        for cid, v in sigs.items():
+            by_len.setdefault(len(v), []).append(cid)
+        raise ValueError(f"Assinaturas '{kind}' com comprimentos diferentes entre clientes "
+                         f"({by_len}); não são comparáveis.")
+    return {c: sigs[c].astype(np.float64) for c in sorted(sigs)}, failed
+
+
+def evaluate_latent_dim(signatures, distances, n_clusters, min_cluster_size=3, n_bootstrap=100,
+                        linkage="average", legacy=False, seed=0):
+    """Uma linha por distância, no formato de `latent_dimensions_evaluation_<dist>.csv` da
+    referência (estabilidade μ/σ, grupos, representantes, silhueta, CH, DB), mais o custo
+    normalizado (critério do branch) e a ordem dos clientes (`cids`), sem a qual os rótulos de
+    `clusters` não dizem a quem pertencem.
+
+    Falhas por distância (ex.: `_enforce_min_cluster_size` sem doador numa reamostragem) viram
+    uma linha com `error`, em vez de derrubar a varredura."""
+    X, cids = matrix(signatures, None)
+    rows = []
+    for name, fn in distances.items():
+        row = {"distance_fn": name, "n_clients": len(cids), "cids": list(cids), "error": None}
+        try:
+            model = BaseClustering(n_clusters=n_clusters, distance_fn=fn, linkage=linkage,
+                                   min_cluster_size=min_cluster_size)
+            stab = model.centroid_stability(X, n_bootstrap=n_bootstrap, random_state=seed,
+                                            legacy=legacy)
+            final = BaseClustering(n_clusters=n_clusters, distance_fn=fn, linkage=linkage,
+                                   min_cluster_size=min_cluster_size)
+            labels = final.fit_predict(X)
+            reps = final.get_representatives()
+            row.update({"mean_stability": stab["mean_stability"],
+                        "std_stability": stab["std_stability"],
+                        "normalized_cost": stab["normalized_cost"], "scale": stab["scale"],
+                        "clusters": [int(l) for l in labels],
+                        "representatives": [cids[i] for i in reps],
+                        "cluster_sizes": np.bincount(labels, minlength=n_clusters).tolist(),
+                        "silhouette_score": np.nan, "calinski_harabasz_score": np.nan,
+                        "davies_bouldin_score": np.nan})
+            if 1 < len(set(labels)) < len(X):
+                row["silhouette_score"] = float(silhouette_score(X, labels, metric=fn))
+                row["calinski_harabasz_score"] = float(calinski_harabasz_score(X, labels))
+                row["davies_bouldin_score"] = float(davies_bouldin_score(X, labels))
+        except Exception as exc:
+            log(WARNING, f"{name}: descartada ({type(exc).__name__}: {exc})")
+            row["error"] = f"{type(exc).__name__}: {exc}"
+        rows.append(row)
+    return rows
+
+
+def pick_committee_row(rows, distance, legacy=False):
+    """A linha do comitê: a da distância pedida, ou, com `distance="auto"`, a escolhida pelo
+    critério da simulação (`selection_strategy._pick_metric`): menor custo normalizado; no modo
+    legado, o MAIOR `mean_stability` (o defeito antigo, mantido como braço de ablação)."""
+    ok = [r for r in rows if r.get("error") is None]
+    if distance == "auto":
+        if legacy:
+            return max(ok, key=lambda r: r["mean_stability"]) if ok else None
+        ok = [r for r in ok if np.isfinite(r["normalized_cost"]) and r["normalized_cost"] >= 0]
+        return min(ok, key=lambda r: r["normalized_cost"]) if ok else None
+    return next((r for r in ok if r["distance_fn"] == distance), None)
+
+
+def committee_payload(row, meta):
+    """Conteúdo de `representative_in_{k}_clusters`: o dict {cid: {cluster,
+    cluster_representative}} que o `TimeVAEClientManager` da referência lia, sob `clients`, mais
+    `meta` (assinatura, ld, distância, config do gerador) para o FL saber de onde veio."""
+    reps = set(row["representatives"])
+    clients = {cid: {"cluster": int(lab), "cluster_representative": cid in reps}
+               for cid, lab in zip(row["cids"], row["clusters"])}
+    return {"meta": {**meta, "distance_fn": row["distance_fn"],
+                     "representatives": list(row["representatives"]),
+                     "silhouette_score": row["silhouette_score"],
+                     "mean_stability": row["mean_stability"],
+                     "normalized_cost": row["normalized_cost"]},
+            "clients": clients}

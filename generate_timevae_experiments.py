@@ -19,7 +19,13 @@ Além das avaliações, cada cliente extrai a sua assinatura latente com o mesmo
 etc/TimeVAE/<loc>/latents/ são o insumo de src/base/latent_clustering.py.
 
 `--mode baseline` treina no real e testa no real, sem gerador (e sem assinatura).
+
+`--latent_dim` aceita uma lista (`--latent_dim 2 8 16 32 64 96`): continua um contêiner por
+cliente, que roda os ld em sequência. `--mode latent` só (re)extrai as assinaturas, treinando o
+gerador apenas se ele faltar no cache — depois, `python cluster_latents.py --loc <loc>`.
 """
+import shlex
+
 import yaml
 from argparse import ArgumentParser
 from logging import INFO
@@ -72,6 +78,38 @@ def build_service(cid, args, build=False):
         command = list(GENERATOR_FLAGS)
         if args.batch_size:
             command[command.index("--batch_size") + 1] = str(args.batch_size)
+    argv = [
+        "python", "eval_timevae.py",
+        "--loc", args.loc,
+        "--filter_bs", str(cid),
+        "--model_name", args.model_name,
+        "--data_path", f"dataset/pecanstreet/15min/{args.loc}/train/",
+        "--test_path", f"dataset/pecanstreet/15min/{args.loc}/test/",
+        "--mode", args.mode,
+        "--timevae_epochs", str(args.timevae_epochs),
+        "--r_epochs", str(args.r_epochs),
+        "--seed", str(args.seed),
+        "--gpu_slots", str(args.gpu_slots),
+    ] + (["--r_batch_size", str(args.r_batch_size)] if args.r_batch_size else []) \
+      + (["--gen_holdout_days", str(args.gen_holdout_days)] if args.gen_holdout_days > 0 else []) \
+      + (["--plots"] if args.plots else []) \
+      + (["--min_week_windows", str(args.min_week_windows),
+          "--latent_x_samples", str(args.latent_x_samples)] if args.latents else ["--no_latents"])
+    dims = args.latent_dim or []
+    if len(dims) <= 1:
+        entrypoint = argv + [a for d in dims for a in ("--latent_dim", str(d))]
+    else:
+        # Vários ld: o MESMO contêiner do cliente roda um ld depois do outro. Um contêiner por
+        # (cliente, ld) daria 25 × 6 = 150 contêineres carregando dados ao mesmo tempo antes do
+        # GPULock; em sequência são 25, e o lock continua limitando a GPU. Um ld que falha não
+        # interrompe os seguintes, mas o contêiner sai com 1 (o run_all_timevae.sh o lista).
+        cmd = " ".join(shlex.quote(a) for a in argv + command)
+        loop = " ".join(str(d) for d in dims)
+        # `$$`: o Compose interpola `$var` com o ambiente do HOST ao ler o YAML (sem a variável,
+        # `$ld` virava "" e o eval_timevae.py recebia `--latent_dim ""`); `$$` chega ao sh como `$`.
+        entrypoint = ["sh", "-c", f'rc=0; for ld in {loop}; do echo "[{cid}] latent_dim $$ld"; '
+                                  f'{cmd} --latent_dim "$$ld" || rc=1; done; exit $$rc']
+        command = []
     service = {
         "image": "timevae-eval-img",
         # Sem o modelo no nome, como os fl_client_<cid> da simulação: o compose de outro modelo
@@ -93,23 +131,7 @@ def build_service(cid, args, build=False):
             "devices": [{"driver": "nvidia", "count": 1, "capabilities": ["gpu"]}]}}},
         "shm_size": "1gb",
         "restart": "no",
-        "entrypoint": [
-            "python", "eval_timevae.py",
-            "--loc", args.loc,
-            "--filter_bs", str(cid),
-            "--model_name", args.model_name,
-            "--data_path", f"dataset/pecanstreet/15min/{args.loc}/train/",
-            "--test_path", f"dataset/pecanstreet/15min/{args.loc}/test/",
-            "--mode", args.mode,
-            "--timevae_epochs", str(args.timevae_epochs),
-            "--r_epochs", str(args.r_epochs),
-            "--seed", str(args.seed),
-            "--gpu_slots", str(args.gpu_slots),
-        ] + (["--latent_dim", str(args.latent_dim)] if args.latent_dim is not None else [])
-          + (["--r_batch_size", str(args.r_batch_size)] if args.r_batch_size else [])
-          + (["--gen_holdout_days", str(args.gen_holdout_days)] if args.gen_holdout_days > 0 else [])
-          + (["--plots"] if args.plots else [])
-          + (["--min_week_windows", str(args.min_week_windows)] if args.latents else ["--no_latents"]),
+        "entrypoint": entrypoint,
         "command": command,
     }
     if build:
@@ -129,13 +151,16 @@ def main():
                              "--gpu_slots de cada eval_timevae.py, que arbitra via GPULock sobre "
                              "./lock_dir — o mesmo mecanismo dos clientes da simulação FL.")
     parser.add_argument("--model_name", type=str, default="lstm")
-    parser.add_argument("--mode", type=str, default="both", choices=["both", "TSTR", "TRTS", "baseline"],
-                        help="'baseline' treina no real e testa no real, sem gerador; os demais "
-                             "avaliam o gerador.")
+    parser.add_argument("--mode", type=str, default="both", choices=["both", "TSTR", "TRTS", "baseline", "latent"],
+                        help="'baseline' treina no real e testa no real, sem gerador; 'latent' só "
+                             "extrai a assinatura (gerador do cache, sem regressor) — use para "
+                             "regravar os .pkl depois de mudar o que a fase latent grava; os "
+                             "demais avaliam o gerador.")
     parser.add_argument("--timevae_epochs", type=int, default=200)
-    parser.add_argument("--latent_dim", type=int, default=None,
-                        help="Dimensão latente do gerador. Omitido = default do eval_timevae.py. "
-                             "Ignorado em --mode baseline.")
+    parser.add_argument("--latent_dim", type=int, nargs="+", default=None,
+                        help="Dimensão(ões) latente(s) do gerador. Omitido = default do "
+                             "eval_timevae.py. Com vários (ex.: 2 8 16 32 64 96), cada contêiner "
+                             "roda os ld em sequência para o seu cliente. Ignorado em --mode baseline.")
     parser.add_argument("--r_epochs", type=int, default=20)
     parser.add_argument("--r_batch_size", type=int, default=None,
                         help="Tamanho do lote do regressor. Se omitido, usa o default de eval_timevae.py.")
@@ -152,6 +177,9 @@ def main():
                         help="Não extrai a assinatura latente.")
     parser.add_argument("--min_week_windows", type=int, default=336,
                         help="Mínimo de janelas para uma semana entrar na assinatura semanal.")
+    parser.add_argument("--latent_x_samples", type=int, default=100,
+                        help="Janelas de treino reais/reconstruídas gravadas no .pkl latente "
+                             "(figuras PCA/t-SNE do clustering).")
     parser.add_argument("--out", type=str, default=None,
                         help="Default: docker-compose.timevae.<loc>.<modelo>.yml")
     args = parser.parse_args()
@@ -174,7 +202,7 @@ def main():
         "# GERADO POR generate_timevae_experiments.py — NÃO EDITE À MÃO.\n"
         f"# Localidade: {args.loc} | modelo: {args.model_name} | clientes: {len(cids)} | "
         f"modo: {args.mode} | semente: {args.seed}"
-        f"{'' if args.latent_dim is None else f' | latent_dim: {args.latent_dim}'}\n"
+        f"{'' if args.latent_dim is None else ' | latent_dim: ' + ' '.join(map(str, args.latent_dim))}\n"
         "#\n"
         "#   docker compose -f %s up --build\n"
         "#\n"
