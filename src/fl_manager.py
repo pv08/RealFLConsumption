@@ -17,8 +17,10 @@ from src.utils.logger import log
 from src.utils.notifier import send_webhook_notification
 
 class FLServerState:
-    def __init__(self, selection_strategy, aggr_strategy, required_clients=5, clients_per_round=2, max_rounds=10, optimize_clients: bool=True, wandb_config: dict=None, seed: int=0, disable_blockchain: bool=False, epochs=None, loc=None, enable_notifications: bool=False, enable_wandb: bool=False):
+    def __init__(self, selection_strategy, aggr_strategy, required_clients=5, clients_per_round=2, max_rounds=10, optimize_clients: bool=True, wandb_config: dict=None, seed: int=0, disable_blockchain: bool=False, epochs=None, loc=None, enable_notifications: bool=False, enable_wandb: bool=False, run_dir: str='etc/fl'):
         self.global_model = None
+        # Raiz das saidas; o padrao 'etc/fl' reproduz o layout antigo.
+        self.run_dir = run_dir.rstrip('/')
         self.global_weights = None
         self.disable_blockchain = disable_blockchain
         self.epochs = epochs
@@ -80,6 +82,14 @@ class FLServerState:
 
         self.history = defaultdict(list)
         self.history["seed"] = self.seed
+        self.history["run_dir"] = self.run_dir
+        # Comite fixo: guarda de onde veio e o meta do clustering (ld, distancia, assinatura,
+        # config do gerador), para o resultado ser atribuivel ao comite sem o JSON ao lado.
+        if hasattr(selection_strategy, "committee_file"):
+            self.history["committee"] = {"file": selection_strategy.committee_file,
+                                         "representatives": list(selection_strategy.representatives),
+                                         "labels": dict(selection_strategy.labels),
+                                         "meta": selection_strategy.meta}
         self.best_loss, self.best_round = np.inf, -1
         log(INFO, f"Aggregation Algorithm: {repr(self.aggr_strategy)}")
         log(INFO, f"Client Selection Mechanism: {repr(self.selection_strategy)}")
@@ -175,7 +185,7 @@ class FLServerState:
         self.global_weights = [val.cpu().numpy() for _, val in self.global_model.state_dict().items()]
         self.model_name = type(self.global_model).__name__
         if not self.disable_blockchain:
-            self.ledger = Blockchain(log_dir=f'etc/fl/logs/{self.model_name}/')
+            self.ledger = Blockchain(log_dir=f'{self.run_dir}/logs/{self.model_name}/')
         log(INFO, f"Global model architecture defined as {type(self.global_model).__name__}")
 
     def register_client(self, client_id, message_obj):
@@ -263,8 +273,8 @@ class FLServerState:
         if _round_losses[-1] <= self.best_loss:
             self.best_loss = _round_losses[-1]
             self.best_round = self.current_round
-            mkdir_if_not_exists(f'etc/fl/server/ckpt/{self.model_name}')
-            T.save(self.global_model.state_dict(), f"etc/fl/server/ckpt/{self.model_name}/global_model_loss-{self.best_loss}_round-{self.best_round}.pth")
+            mkdir_if_not_exists(f'{self.run_dir}/server/ckpt/{self.model_name}')
+            T.save(self.global_model.state_dict(), f"{self.run_dir}/server/ckpt/{self.model_name}/global_model_loss-{self.best_loss}_round-{self.best_round}.pth")
 
         log_dict = {
             "server/global_loss": _weighted_losses,
@@ -283,13 +293,13 @@ class FLServerState:
 
             # Se todos avaliaram
         if len(self.tests_received) >= self.required_clients:
-            mkdir_if_not_exists(f'etc/fl/results/{self.model_name}/')
-            with open(f'etc/fl/logs/{self.model_name}/history_simulation.pkl', "wb") as f:
+            mkdir_if_not_exists(f'{self.run_dir}/results/{self.model_name}/')
+            with open(f'{self.run_dir}/logs/{self.model_name}/history_simulation.pkl', "wb") as f:
                 pickle.dump(self.history, f)
-            log(INFO, f"Simulation history saved on etc/fl/logs/{self.model_name}/history_simulation.pkl")
-            with open(f'etc/fl/results/{self.model_name}/global_model_cids_tests.pkl', "wb") as f:
+            log(INFO, f"Simulation history saved on {self.run_dir}/logs/{self.model_name}/history_simulation.pkl")
+            with open(f'{self.run_dir}/results/{self.model_name}/global_model_cids_tests.pkl', "wb") as f:
                 pickle.dump(self.tests_received, f)
-                log(INFO, f"Simulation testing saved on etc/fl/results/{self.model_name}/global_model_cids_tests.pkl")
+                log(INFO, f"Simulation testing saved on {self.run_dir}/results/{self.model_name}/global_model_cids_tests.pkl")
 
     def receive_metrics(self, client_id, metrics):
         # `pop` incondicional: com indexacao dura, um cliente que nao mandasse a chave derrubava
@@ -354,25 +364,25 @@ class FLServerState:
             update_log[f"client/{cid}/time_spent"] = v["time_spent"]
         self._wlog(update_log)
 
-        mkdir_if_not_exists(f'etc/fl/local/ckpt/{self.model_name}/')
-        mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/local/')
+        mkdir_if_not_exists(f'{self.run_dir}/local/ckpt/{self.model_name}/')
+        mkdir_if_not_exists(f'{self.run_dir}/logs/{self.model_name}/local/')
 
         for k, v in self.updates_received.items():
-            mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/local/{k}')
-            with open(f'etc/fl/logs/{self.model_name}/local/{k}/fl_round_{self.current_round}_local_train_loss.npy', 'wb') as f:
+            mkdir_if_not_exists(f'{self.run_dir}/logs/{self.model_name}/local/{k}')
+            with open(f'{self.run_dir}/logs/{self.model_name}/local/{k}/fl_round_{self.current_round}_local_train_loss.npy', 'wb') as f:
                 np.save(f, np.array(v["train_history"]))
-            with open(f'etc/fl/logs/{self.model_name}/local/{k}/fl_round_{self.current_round}_local_val_loss.npy', 'wb') as f:
+            with open(f'{self.run_dir}/logs/{self.model_name}/local/{k}/fl_round_{self.current_round}_local_val_loss.npy', 'wb') as f:
                 np.save(f, np.array(v["val_history"]))
 
             _tmp_model = copy.deepcopy(self.global_model)
             params_dict = zip(_tmp_model.state_dict().keys(), v["params"])
             state_dict = OrderedDict({k: T.Tensor(v) for k, v in params_dict})
             _tmp_model.load_state_dict(state_dict, strict=True)
-            mkdir_if_not_exists(f'etc/fl/local/ckpt/{self.model_name}/{k}')
+            mkdir_if_not_exists(f'{self.run_dir}/local/ckpt/{self.model_name}/{k}')
             T.save(_tmp_model.state_dict(),
-                   f"etc/fl/local/ckpt/{self.model_name}/{k}/local_model_loss-{v['val_loss']}_round-{self.current_round}.pth")
+                   f"{self.run_dir}/local/ckpt/{self.model_name}/{k}/local_model_loss-{v['val_loss']}_round-{self.current_round}.pth")
 
-            log(INFO, f"etc/fl/local/ckpt/{self.model_name}/{k}/local_model_loss-{v['val_loss']}_round-{self.current_round}.pth")
+            log(INFO, f"{self.run_dir}/local/ckpt/{self.model_name}/{k}/local_model_loss-{v['val_loss']}_round-{self.current_round}.pth")
 
     def receive_update(self, client_id, client_res):
         """Recebe pesos treinados e verifica agregação."""
@@ -432,8 +442,8 @@ class FLServerState:
                    if isinstance(v, dict) and "latent_space" in v}
         if not latents:
             return
-        mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/')
-        path = f'etc/fl/logs/{self.model_name}/client_latents.pkl'
+        mkdir_if_not_exists(f'{self.run_dir}/logs/{self.model_name}/')
+        path = f'{self.run_dir}/logs/{self.model_name}/client_latents.pkl'
         try:
             with open(path, "wb") as f:
                 pickle.dump({"seed": self.seed,
@@ -456,8 +466,8 @@ class FLServerState:
         self._selection_log_written = len(entries)
         if not new_entries:
             return []
-        mkdir_if_not_exists(f'etc/fl/logs/{self.model_name}/')
-        path = f'etc/fl/logs/{self.model_name}/selection_log.jsonl'
+        mkdir_if_not_exists(f'{self.run_dir}/logs/{self.model_name}/')
+        path = f'{self.run_dir}/logs/{self.model_name}/selection_log.jsonl'
         try:
             with open(path, 'a') as f:
                 for entry in new_entries:

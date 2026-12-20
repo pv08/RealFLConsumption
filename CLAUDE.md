@@ -34,7 +34,7 @@ python app-server.py \
   --required_clients 5 \
   --clients_per_round 3 \
   --max_rounds 10 \
-  --client_strategy random \      # or: fixed-representativeness | weekly-representativeness
+  --client_strategy random \      # or: committee (+ --committee_file) | fixed-representativeness | weekly-representativeness
   --aggregation fedavg            # or: avg | medianavg | fedprox | fedadagrad | fedyogi | fedadam | fedavgm
   # add --optimize_clients to enable per-client Optuna hyperparameter search
 
@@ -52,12 +52,18 @@ python app-client.py \
 ### Generate a Docker Compose cluster (server + all clients as GPU services)
 ```bash
 python generate_simulation.py --loc austin --model_name lstm \
-  --max_rounds 10 --epochs 200 --clients_per_round 5 [--optimize_clients]
-# writes docker-compose.gpu.<model>.<loc>.yml
+  --max_rounds 10 --epochs 200 --clients_per_round 5 [--optimize_clients] \
+  [--client_strategy committee --latent_dim 2 [--committee_distance euclidean-squared] [--signature test_curve] | --committee_file <json>]
+# writes docker-compose.gpu.<model>.<loc>.<tag>.seed<seed>.yml  (tag = random | committee_ld<d>_<dist>_<sig>)
 
-docker compose -f docker-compose.gpu.lstm.austin.yml up --build
+docker compose -f docker-compose.gpu.lstm.austin.random.seed0.yml up --build
+
+# batch: one simulation per (loc x ld x model), same client seed per model across loc/ld/strategies
+bash run_all_models.sh -loc austin [california ...] [-models rnn lstm gru] [-strategy random|committee] [-latent_dim 2 8 16 32 64 96] \
+  [-committee_distance euclidean-squared] [-signature test_curve] [-server_seed <n>|same] \
+  [-epochs 200] [-clients_per_round 5] [-max_rounds 10] [-gpu_slots 1] [-notify] [-wandb]
 ```
-`generate_simulation.py` reads the client id list per location from `get_available_clients_location()` in `src/utils/functions.py` and sets `--required_clients` to the full list size.
+`generate_simulation.py` reads the client id list per location from `get_available_clients_location()` in `src/utils/functions.py` and sets `--required_clients` to the full list size. It passes the server a per-run `--run_dir etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (see Output Structure). `run_all_models.sh` gives each model the client seed `<clients_per_round><epochs><max_rounds> + idx` with idx = position in `rnn lstm gru cnn` (1-based) — the same seeds as before `-models` existed. Without `-server_seed`, `generate_simulation.py` draws a random server seed (global init + random selection), so committees of different ld also differ in their initial global model; `-server_seed same` sets it equal to the client seed.
 
 ### Optuna dashboard (only relevant with --optimize_clients)
 ```bash
@@ -102,10 +108,17 @@ The `check_task(client_id, message_obj)` method is the router that maps `(phase,
 | CLI value | Class | Behavior |
 |---|---|---|
 | `random` | `RandomSelection` | Uniform random sample each round |
+| `committee` | `CommitteeSelection` | **The thesis flow.** Always the same representatives, read from the `cluster_latents.py` JSON (`--committee_file`); no latents requested, no re-clustering, no checking of the committee during the run (decided 2026-12-19) |
 | `fixed-representativeness` | `TimeVAE` | Cluster clients by latent signature **once**, cache the committee permanently |
 | `weekly-representativeness` | `TimeVAEWeeklyRepresentativeSelection` | Re-cluster every `rounds_per_week` rounds |
 
 TimeVAE strategies sweep 8 distance metrics (euclidean, squared-euclidean, manhattan, cosine, hassanat, minkowski, chebyshev, canberra) and pick the one with the best **bootstrap centroid stability** (`BaseClustering.centroid_stability` in `src/base/clustering.py`), then take the medoid of each cluster as its representative. `BaseClustering` wraps agglomerative clustering on a precomputed distance matrix and enforces `min_cluster_size` by stealing members from larger clusters.
+
+#### Fixed committee from the offline clustering (`committee`) — the thesis flow
+
+`cluster_latents.py` writes `etc/TimeVAE/<loc>/results/clusters/representative_in_<k>_clusters_ld<d>_<dist>_<sig>.json`; `CommitteeSelection` (`selection_strategy.py`) loads it and returns the `cluster_representative` clients **every round**. All clients still register, evaluate every round (INITIAL_EVAL/GLOBAL_EVAL) and run the final test — only the committee trains; the rest long-poll through TRAINING. The class name has no `"TimeVAE"`, so `check_task` never sets `req_latent_space` and clients do not train a selection VAE. Cids are compared as strings (`--filter_bs` arrives as a string, JSON keys are strings).
+
+Fail-loud checks, all raising `CommitteeError`: missing file / no `clients` key / no representative (construction); `--clients_per_round` ≠ number of representatives (`validate`, at server start); a representative not registered, or a registered client absent from the file (first `select`, i.e. end of INITIAL_EVAL). `app-server.py` re-raises `CommitteeError` from the selector loop — every other exception there only closes the offending connection, which would leave the server waiting forever. `generate_simulation.py --client_strategy committee` runs the same checks (plus `meta.loc` = `--loc`, and the file must be under `etc/`, the only thing mounted) **before** any container starts. The run records `history["committee"]` (file, representatives, labels, the JSON's `meta`: ld, distance, signature, generator config) and one `selection_log.jsonl` line per round with the labels and ld. Test: `python tools/test_committee_selection.py` (CPU, fake clients).
 
 #### TimeVAE selection — end-to-end flow
 
@@ -192,10 +205,10 @@ Only the **first** service carries `build:`; the rest reference `image: timevae-
 
 Omitting `--filter_bs` covers **every** client of the location (`get_available_clients_location`); pass a list (`--filter_bs 661 8156`) to restrict it. Every service mounts the same host `./lock_dir` so the `flock` is genuinely cross-container, and gets `--gpu_slots` — so `--gpu_slots 3` means at most 3 of the 25 containers train at once. All clients start in parallel; the lock, not the container count, bounds GPU concurrency. Output file is `docker-compose.timevae.<loc>.<model>.yml`.
 
-`run_all_timevae.sh` is the batch driver, in the mold of `run_all_models.sh` (same arg parsing, `.env` sourcing, `--notify`, `trap cleanup EXIT`): it sweeps models, generating and running one compose each. The generator and signatures do not depend on the regressor, so the 2nd/3rd model of the sweep reload the generators from cache and rewrite the same latent files.
+`run_all_timevae.sh` is the batch driver, in the mold of `run_all_models.sh` (same arg parsing, `.env` sourcing, `--notify`, `trap cleanup EXIT`): it sweeps locations (`-loc` takes a list, all validated before the first run) × models, generating and running one compose each. The generator and signatures do not depend on the regressor, so the 2nd/3rd model of the sweep reload the generators from cache and rewrite the same latent files.
 
 ```bash
-bash run_all_timevae.sh -loc austin -gpu_slots 3 [-models rnn lstm gru] [-mode both|TSTR|TRTS|baseline|latent] \
+bash run_all_timevae.sh -loc austin [california ...] -gpu_slots 3 [-models rnn lstm gru] [-mode both|TSTR|TRTS|baseline|latent] \
   [-seed 0] [-timevae_epochs 200] [-r_epochs 20] [-r_batch_size n] [-batch_size n] [-latent_dim n ...] \
   [-gen_holdout_days 0] [-no_latents] [-no_plots] [-notify]
 ```
@@ -219,10 +232,11 @@ Unlike the FL script it **cannot** use `--exit-code-from` / `--abort-on-containe
 `participant_preprocessing.py` (`ParticipantData`) turns raw Pecan Street CSVs into feature frames (grid→`consumption`, solar→`generation`, temporal fields, weather join via `dataset/pecanstreet/weather_data/open-meteo-<loc>.csv`). `processing.py` (`Processing`, subclass of `Data`) handles NaN imputation, train/val split, scaling (default `minmax` to `[-1, 1]`), time-lag generation (default `num_lags=96` = 24h at 15-min sampling), and reshaping to `(samples, lags, features)`. The single default target is `consumption`. `LocalFileDataset` (`src/data.py`) just loads the resulting `.npy` tensors.
 
 ### Output Structure (all under `etc/`, gitignored)
-- `etc/fl/server/ckpt/<Model>/` — best global checkpoints (`.pth`, keyed by loss/round)
-- `etc/fl/local/ckpt/<Model>/<cid>/` — per-client local checkpoints
-- `etc/fl/logs/<Model>/` — `history_simulation.pkl`, per-round local loss `.npy`, `blockchain_ledger.jsonl`
-- `etc/fl/results/<Model>/` — final `global_model_cids_tests.pkl`
+FL outputs live under the server's `--run_dir` (default `etc/fl`, the old layout). `generate_simulation.py` passes `etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (`tag` = `random` or `committee_ld<d>_<dist>_<sig>`, from the committee file name), because the old layout had neither location nor strategy in the path and each run overwrote the previous one. Results from before 2026-12-19 are still in the old layout. Inside `<run_dir>`:
+- `server/ckpt/<Model>/` — best global checkpoints (`.pth`, keyed by loss/round)
+- `local/ckpt/<Model>/<cid>/` — per-client local checkpoints
+- `logs/<Model>/` — `history_simulation.pkl`, `selection_log.jsonl`, per-round local loss `.npy`, `blockchain_ledger.jsonl`
+- `results/<Model>/` — final `global_model_cids_tests.pkl`
 - `etc/TimeVAE/<loc>/` — cached TimeVAE checkpoints (`ckpt/`) + logs/configs (`logs/`); generative evaluation results (`results/<Model>/`, `results/plots/`); latent signatures (`latents/`), latent quality (`results/latent/`); client clusters/committees (`results/clusters/`) once clustering is run
 - `optuna_db/` — per-model SQLite Optuna studies
 

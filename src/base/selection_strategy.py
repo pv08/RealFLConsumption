@@ -1,3 +1,5 @@
+import json
+import os
 import random
 import numpy as np
 from abc import ABC, abstractmethod
@@ -71,7 +73,7 @@ class _BaseRepresentativeSelection(BaseSelectionStrategy):
         self.round_counter = 0
         self.cached_representatives = None
         # Uma entrada por chamada de select(): metrica vencedora, custo, rotulos e comite.
-        # O servidor persiste isso em etc/fl/logs/<Model>/selection_log.jsonl.
+        # O servidor persiste isso em <run_dir>/logs/<Model>/selection_log.jsonl.
         self.selection_log = []
 
         available = LEGACY_DISTANCE_FUNCTIONS if legacy_stability else DISTANCE_FUNCTIONS
@@ -279,6 +281,89 @@ class TimeVAEWeeklyRepresentativeSelection(_BaseRepresentativeSelection):
 
     def __repr__(self):
         return f"TimeVAE Weekly Representative Selection (Rounds/Week: {self.rounds_per_week})"
+
+
+class CommitteeError(ValueError):
+    """Comite incompativel com a simulacao. O loop do servidor relanca esta excecao (as demais
+    so fecham a conexao do cliente), para o servidor cair em vez de ficar parado esperando."""
+
+
+class CommitteeSelection(BaseSelectionStrategy):
+    """Comite FIXO lido do JSON do `cluster_latents.py`; o mesmo em todas as rodadas.
+
+    O clustering acontece fora da simulacao (offline, sobre os latentes dos geradores), entao o
+    servidor nao pede latente a ninguem: o nome da classe nao contem "TimeVAE", que e o que
+    `FLServerState.check_task` usa para ligar `req_latent_space`. Nao ha re-clusterizacao nem
+    verificacao dos representantes durante a simulacao (decidido em 2026-12-19).
+
+    Formato do arquivo: `{"meta": {...}, "clients": {cid: {"cluster", "cluster_representative"}}}`
+    (`cluster_latents.committee_payload`). Os cids sao comparados como texto: o cliente manda
+    `--filter_bs` como string e o JSON tem chaves string.
+    """
+
+    def __init__(self, committee_file: str):
+        if not committee_file:
+            raise CommitteeError("--client_strategy committee exige --committee_file.")
+        if not os.path.isfile(committee_file):
+            raise FileNotFoundError(f"Arquivo do comite nao encontrado: {committee_file}")
+        with open(committee_file) as f:
+            payload = json.load(f)
+        if "clients" not in payload:
+            raise CommitteeError(f"{committee_file}: sem a chave 'clients' (esperado o JSON do cluster_latents.py).")
+        self.committee_file = committee_file
+        self.meta = payload.get("meta", {})
+        self.labels = {str(cid): int(v["cluster"]) for cid, v in payload["clients"].items()}
+        self.representatives = sorted(str(cid) for cid, v in payload["clients"].items()
+                                      if v.get("cluster_representative"))
+        if not self.representatives:
+            raise CommitteeError(f"{committee_file}: nenhum cliente marcado como cluster_representative.")
+        self.selection_log = []
+        self.round_counter = 0
+        self._checked = False
+
+    def validate(self, clients_per_round: int):
+        """Checagem de partida: o comite define quantos treinam por rodada."""
+        if clients_per_round != len(self.representatives):
+            raise CommitteeError(f"--clients_per_round {clients_per_round} difere do numero de representantes "
+                             f"do comite ({len(self.representatives)}) em {self.committee_file}.")
+
+    def _check_registered(self, registered_clients):
+        registered = {str(c) for c in registered_clients}
+        missing = sorted(set(self.representatives) - registered)
+        if missing:
+            raise CommitteeError(f"Representantes do comite ausentes da simulacao: {missing} "
+                             f"({self.committee_file}).")
+        outside = sorted(registered - set(self.labels))
+        if outside:
+            raise CommitteeError(f"Clientes da simulacao fora do comite: {outside} ({self.committee_file}). "
+                             f"O arquivo e de outra regiao ou de outra lista de clientes?")
+        self._checked = True
+
+    def select(self, registered_clients, num_required, client_metadata=None):
+        if not self._checked:
+            self._check_registered(registered_clients)
+        self.round_counter += 1
+        # Devolve os cids com o MESMO tipo das chaves de registered_clients (o servidor compara
+        # `client_id in self.selected_clients`).
+        by_str = {str(c): c for c in registered_clients}
+        selected = [by_str[c] for c in self.representatives]
+        self.selection_log.append({
+            "round": self.round_counter, "week_key": None,
+            "metric": self.meta.get("distance_fn"),
+            "mean_cost": None, "scale": None,
+            "normalized_cost": self.meta.get("normalized_cost"),
+            "representatives": list(self.representatives), "n_valid": len(registered_clients),
+            "labels": {c: self.labels[c] for c in sorted(by_str)}, "fallback": None,
+            "legacy_stability": bool(self.meta.get("legacy_stability", False)),
+            "committee_file": self.committee_file,
+            "latent_dim": self.meta.get("latent_dim"),
+            "signature": self.meta.get("signature"),
+        })
+        return selected
+
+    def __repr__(self):
+        return (f"Fixed Committee Selection ({os.path.basename(self.committee_file)}: "
+                f"{self.representatives})")
 
 
 class RandomSelection(BaseSelectionStrategy):

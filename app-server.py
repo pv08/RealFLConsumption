@@ -7,7 +7,8 @@ from datetime import timedelta
 from typing import Optional
 from logging import INFO, ERROR, WARNING
 from src.comm import libserver
-from src.base.selection_strategy import RandomSelection, TimeVAE, TimeVAEWeeklyRepresentativeSelection
+from src.base.selection_strategy import (RandomSelection, TimeVAE, TimeVAEWeeklyRepresentativeSelection,
+                                         CommitteeSelection, CommitteeError)
 from src.base.aggregation_strategy import Aggregator
 from src.fl_manager import FLServerState
 from src.utils.logger import log
@@ -28,25 +29,38 @@ def accept_wrapper(sock, fl_state):
 
 def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None, seed: int=0,
                         rounds_per_week: int=10, distance_fn: Optional[str]=None,
-                        n_bootstrap: int=50, legacy_stability: bool=False):
+                        n_bootstrap: int=50, legacy_stability: bool=False,
+                        committee_file: Optional[str]=None):
     # Parametros comuns as duas estrategias baseadas em clustering do espaco latente.
     clustering_kwargs = dict(min_cluster_size=cluster_size, n_bootstrap=n_bootstrap,
                              distance_fn=distance_fn, legacy_stability=legacy_stability, seed=seed)
     if strategy == "random":
         return RandomSelection(seed=seed)
+    elif strategy == "committee":
+        return CommitteeSelection(committee_file=committee_file)
     elif strategy == "fixed-representativeness" and cluster_size is not None:
         return TimeVAE(**clustering_kwargs)
     elif strategy == "weekly-representativeness" and cluster_size is not None:
         return TimeVAEWeeklyRepresentativeSelection(rounds_per_week=rounds_per_week, **clustering_kwargs)
     else:
-        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'fixed-representativeness', 'weekly-representativeness']")
+        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'committee', 'fixed-representativeness', 'weekly-representativeness']")
 
 
 def main():
     parser = ArgumentParser()
     parser.add_argument('--host', type=str, default="127.0.0.1")
     parser.add_argument('--port', type=int, default=65432)
-    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'fixed-representativeness', 'weekly-representativeness']")
+    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'committee', 'fixed-representativeness', 'weekly-representativeness']. "
+                             "'committee' treina sempre os mesmos representantes, lidos de --committee_file.")
+    parser.add_argument('--committee_file', type=str, default=None,
+                        help="JSON do comite fixo gerado pelo cluster_latents.py "
+                             "(representative_in_<k>_clusters_ld<d>_<dist>_<sig>.json). So com "
+                             "--client_strategy committee; --clients_per_round tem de ser igual ao "
+                             "numero de representantes.")
+    parser.add_argument('--run_dir', type=str, default='etc/fl',
+                        help="Raiz das saidas da simulacao (logs/, results/, server/, local/ dentro "
+                             "dela, como antes). O generate_simulation.py passa uma pasta por execucao "
+                             "para que regiao/estrategia/ld/semente nao se sobrescrevam.")
     parser.add_argument('--min_cluster_size', type=int, default=2)
     parser.add_argument('--rounds_per_week', type=int, default=10,
                         help="Rodadas por 'semana' na estratégia weekly-representativeness: a cada "
@@ -94,7 +108,12 @@ def main():
     strategy = get_select_strategy(strategy=args.client_strategy, cluster_size=args.min_cluster_size,
                                    seed=args.seed, rounds_per_week=args.rounds_per_week,
                                    distance_fn=args.distance_fn, n_bootstrap=args.n_bootstrap,
-                                   legacy_stability=args.legacy_stability)
+                                   legacy_stability=args.legacy_stability,
+                                   committee_file=args.committee_file)
+    if isinstance(strategy, CommitteeSelection):
+        strategy.validate(args.clients_per_round)
+    elif args.committee_file:
+        raise ValueError("--committee_file so vale com --client_strategy committee.")
     aggregation = Aggregator(aggregation_alg=args.aggregation)
     wandb_config = {
         'project': args.wandb_project,
@@ -107,7 +126,7 @@ def main():
                              wandb_config=wandb_config, seed=args.seed,
                              disable_blockchain=args.disable_blockchain,
                              epochs=args.epochs, loc=args.loc, enable_notifications=args.enable_notifications,
-                             enable_wandb=args.enable_wandb)
+                             enable_wandb=args.enable_wandb, run_dir=args.run_dir)
     lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     lsock.bind((host, port))
@@ -128,6 +147,10 @@ def main():
                     message = key.data
                     try:
                         message.process_events(mask)
+                    except CommitteeError:
+                        # Comite incompativel com os clientes: fatal (as outras excecoes so
+                        # fecham a conexao, e o servidor ficaria esperando para sempre).
+                        raise
                     except RuntimeError as e:
                         if "Peer closed" in str(e):
                             log(INFO, f"Client {message.addr} finished the connection (Check-in/Heartbeat concluded)")
