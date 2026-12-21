@@ -8,7 +8,7 @@ from typing import Optional
 from logging import INFO, ERROR, WARNING
 from src.comm import libserver
 from src.base.selection_strategy import (RandomSelection, TimeVAE, TimeVAEWeeklyRepresentativeSelection,
-                                         CommitteeSelection, CommitteeError)
+                                         CommitteeSelection, CommitteeError, AllSelection)
 from src.base.aggregation_strategy import Aggregator
 from src.fl_manager import FLServerState
 from src.utils.logger import log
@@ -36,6 +36,8 @@ def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None
                              distance_fn=distance_fn, legacy_stability=legacy_stability, seed=seed)
     if strategy == "random":
         return RandomSelection(seed=seed)
+    elif strategy == "all":
+        return AllSelection()
     elif strategy == "committee":
         return CommitteeSelection(committee_file=committee_file)
     elif strategy == "fixed-representativeness" and cluster_size is not None:
@@ -43,15 +45,17 @@ def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None
     elif strategy == "weekly-representativeness" and cluster_size is not None:
         return TimeVAEWeeklyRepresentativeSelection(rounds_per_week=rounds_per_week, **clustering_kwargs)
     else:
-        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'committee', 'fixed-representativeness', 'weekly-representativeness']")
+        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'all', 'committee', 'fixed-representativeness', 'weekly-representativeness']")
 
 
 def main():
     parser = ArgumentParser()
     parser.add_argument('--host', type=str, default="127.0.0.1")
     parser.add_argument('--port', type=int, default=65432)
-    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'committee', 'fixed-representativeness', 'weekly-representativeness']. "
-                             "'committee' treina sempre os mesmos representantes, lidos de --committee_file.")
+    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'all', 'committee', 'fixed-representativeness', 'weekly-representativeness']. "
+                             "'all' treina todos os clientes em toda rodada (exige --clients_per_round == "
+                             "--required_clients). 'committee' treina sempre os mesmos representantes, lidos "
+                             "de --committee_file.")
     parser.add_argument('--committee_file', type=str, default=None,
                         help="JSON do comite fixo gerado pelo cluster_latents.py "
                              "(representative_in_<k>_clusters_ld<d>_<dist>_<sig>.json). So com "
@@ -112,6 +116,8 @@ def main():
                                    committee_file=args.committee_file)
     if isinstance(strategy, CommitteeSelection):
         strategy.validate(args.clients_per_round)
+    elif isinstance(strategy, AllSelection):
+        strategy.validate(args.clients_per_round, args.required_clients)
     elif args.committee_file:
         raise ValueError("--committee_file so vale com --client_strategy committee.")
     aggregation = Aggregator(aggregation_alg=args.aggregation)

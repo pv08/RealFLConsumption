@@ -189,8 +189,9 @@ def main():
     parser.add_argument('--batch_size', type=int, default=1024)
     parser.add_argument('--num_workers', type=int, default=0)
     parser.add_argument('--clients_per_round', type=int, default=5)
-    parser.add_argument('--client_strategy', type=str, default='random', choices=['random', 'committee'],
-                        help="random: sorteio por rodada. committee: treinam sempre os representantes do "
+    parser.add_argument('--client_strategy', type=str, default='random', choices=['random', 'all', 'committee'],
+                        help="random: sorteio por rodada. all: todos os clientes da localidade treinam em "
+                             "toda rodada (--clients_per_round vira o numero de clientes). committee: treinam sempre os representantes do "
                              "JSON do cluster_latents.py (comite fixo, sem re-clusterizacao).")
     parser.add_argument('--latent_dim', type=int, default=None,
                         help="committee: ld do comite (monta o caminho do JSON).")
@@ -219,7 +220,13 @@ def main():
 
     server_seed = args.server_seed if args.server_seed is not None else random.randint(0, 2**31 - 1)
 
-    committee_file, tag = None, "random"
+    committee_file, tag = None, args.client_strategy
+    clients_per_round = args.clients_per_round
+    if args.client_strategy == "all":
+        # O numero de clientes difere por localidade (california tem 23); quem define e a lista.
+        clients_per_round = len(cids)
+        log(INFO, f"--client_strategy all: clients_per_round = {clients_per_round} (todos de {args.loc}); "
+                  f"--clients_per_round {args.clients_per_round} ignorado.")
     if args.client_strategy == "committee":
         committee_file, tag = resolve_committee(args.loc, cids, args.clients_per_round, args.committee_file,
                                                 args.latent_dim, args.committee_distance, args.signature)
@@ -228,7 +235,7 @@ def main():
 
     _create_compose(model=args.model_name, location=args.loc, cids=cids,
                     host_port=(args.host, args.port), optimize_clients=args.optimize_clients,
-                    clients_per_round=args.clients_per_round,
+                    clients_per_round=clients_per_round,
                     max_rounds=args.max_rounds, gpu_slots=args.gpu_slots, epochs=args.epochs,
                     batch_size=args.batch_size, num_workers=args.num_workers,
                     disable_blockchain=args.disable_blockchain, client_seed=args.seed,

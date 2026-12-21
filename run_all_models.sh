@@ -96,12 +96,16 @@ notify() {
 }
 
 if [[ ${#LOCS[@]} -eq 0 ]]; then
-    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [<loc> ...] [-epochs <n>] [-clients_per_round <n>] [-max_rounds <n>] [-gpu_slots <n>] [-models rnn lstm gru] [-strategy random|committee] [-latent_dim <d> ...] [-committee_distance <dist>] [-signature <sig>] [-server_seed <n>|same] [-notify] [-wandb]"
+    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [<loc> ...] [-epochs <n>] [-clients_per_round <n>] [-max_rounds <n>] [-gpu_slots <n>] [-models rnn lstm gru] [-strategy random|all|committee] [-latent_dim <d> ...] [-committee_distance <dist>] [-signature <sig>] [-server_seed <n>|same] [-notify] [-wandb]"
     exit 1
 fi
 
 case "$STRATEGY" in
-    random)
+    random|all)
+        # all: every client of the location trains every round; generate_simulation.py sets
+        # clients_per_round to the location's client count (california 23, the others 25).
+        # -clients_per_round still enters the client seed, so 'all' shares the seed of the
+        # random/committee runs of each model.
         if [[ ${#LATENT_DIMS[@]} -gt 0 ]]; then
             echo "[!] - -latent_dim only applies to -strategy committee."
             exit 1
@@ -115,7 +119,7 @@ case "$STRATEGY" in
         fi
         ;;
     *)
-        echo "[!] - Unknown strategy '$STRATEGY'. Valid options: random, committee"
+        echo "[!] - Unknown strategy '$STRATEGY'. Valid options: random, all, committee"
         exit 1
         ;;
 esac
@@ -200,8 +204,9 @@ for MODEL in "${MODELS[@]}"; do
     fi
 
     STRATEGY_ARGS="--client_strategy $STRATEGY"
-    TAG="random"
+    TAG="$STRATEGY"
     LABEL="${LOC} ${MODEL}"
+    [[ "$STRATEGY" == "all" ]] && LABEL="${LABEL} all"
     if [[ "$STRATEGY" == "committee" ]]; then
         STRATEGY_ARGS="$STRATEGY_ARGS --latent_dim $LD --committee_distance $COMMITTEE_DISTANCE --signature $SIGNATURE"
         TAG="committee_ld${LD}_${COMMITTEE_DISTANCE}_${SIGNATURE}"

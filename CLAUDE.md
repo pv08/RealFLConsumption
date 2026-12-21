@@ -34,7 +34,7 @@ python app-server.py \
   --required_clients 5 \
   --clients_per_round 3 \
   --max_rounds 10 \
-  --client_strategy random \      # or: committee (+ --committee_file) | fixed-representativeness | weekly-representativeness
+  --client_strategy random \      # or: all | committee (+ --committee_file) | fixed-representativeness | weekly-representativeness
   --aggregation fedavg            # or: avg | medianavg | fedprox | fedadagrad | fedyogi | fedadam | fedavgm
   # add --optimize_clients to enable per-client Optuna hyperparameter search
 
@@ -53,17 +53,18 @@ python app-client.py \
 ```bash
 python generate_simulation.py --loc austin --model_name lstm \
   --max_rounds 10 --epochs 200 --clients_per_round 5 [--optimize_clients] \
+  [--client_strategy all] \
   [--client_strategy committee --latent_dim 2 [--committee_distance euclidean-squared] [--signature test_curve] | --committee_file <json>]
-# writes docker-compose.gpu.<model>.<loc>.<tag>.seed<seed>.yml  (tag = random | committee_ld<d>_<dist>_<sig>)
+# writes docker-compose.gpu.<model>.<loc>.<tag>.seed<seed>.yml  (tag = random | all | committee_ld<d>_<dist>_<sig>)
 
 docker compose -f docker-compose.gpu.lstm.austin.random.seed0.yml up --build
 
 # batch: one simulation per (loc x ld x model), same client seed per model across loc/ld/strategies
-bash run_all_models.sh -loc austin [california ...] [-models rnn lstm gru] [-strategy random|committee] [-latent_dim 2 8 16 32 64 96] \
+bash run_all_models.sh -loc austin [california ...] [-models rnn lstm gru] [-strategy random|all|committee] [-latent_dim 2 8 16 32 64 96] \
   [-committee_distance euclidean-squared] [-signature test_curve] [-server_seed <n>|same] \
   [-epochs 200] [-clients_per_round 5] [-max_rounds 10] [-gpu_slots 1] [-notify] [-wandb]
 ```
-`generate_simulation.py` reads the client id list per location from `get_available_clients_location()` in `src/utils/functions.py` and sets `--required_clients` to the full list size. It passes the server a per-run `--run_dir etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (see Output Structure). `run_all_models.sh` gives each model the client seed `<clients_per_round><epochs><max_rounds> + idx` with idx = position in `rnn lstm gru cnn` (1-based) — the same seeds as before `-models` existed. Without `-server_seed`, `generate_simulation.py` draws a random server seed (global init + random selection), so committees of different ld also differ in their initial global model; `-server_seed same` sets it equal to the client seed.
+`generate_simulation.py` reads the client id list per location from `get_available_clients_location()` in `src/utils/functions.py` and sets `--required_clients` to the full list size. It passes the server a per-run `--run_dir etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (see Output Structure). With `all`, `generate_simulation.py` replaces `--clients_per_round` with the location's client count (california 23, the others 25) and the server's `AllSelection` trains every registered client every round; `run_all_models.sh -strategy all` still builds the client seed from `-clients_per_round`, so an `all` run shares the client seed of the `random`/`committee` runs of the same model. `run_all_models.sh` gives each model the client seed `<clients_per_round><epochs><max_rounds> + idx` with idx = position in `rnn lstm gru cnn` (1-based) — the same seeds as before `-models` existed. Without `-server_seed`, `generate_simulation.py` draws a random server seed (global init + random selection), so committees of different ld also differ in their initial global model; `-server_seed same` sets it equal to the client seed.
 
 ### Optuna dashboard (only relevant with --optimize_clients)
 ```bash
@@ -108,6 +109,7 @@ The `check_task(client_id, message_obj)` method is the router that maps `(phase,
 | CLI value | Class | Behavior |
 |---|---|---|
 | `random` | `RandomSelection` | Uniform random sample each round |
+| `all` | `AllSelection` | Every registered client trains every round (no selection); the server refuses `--clients_per_round` ≠ `--required_clients` |
 | `committee` | `CommitteeSelection` | **The thesis flow.** Always the same representatives, read from the `cluster_latents.py` JSON (`--committee_file`); no latents requested, no re-clustering, no checking of the committee during the run (decided 2026-12-19) |
 | `fixed-representativeness` | `TimeVAE` | Cluster clients by latent signature **once**, cache the committee permanently |
 | `weekly-representativeness` | `TimeVAEWeeklyRepresentativeSelection` | Re-cluster every `rounds_per_week` rounds |
@@ -232,7 +234,7 @@ Unlike the FL script it **cannot** use `--exit-code-from` / `--abort-on-containe
 `participant_preprocessing.py` (`ParticipantData`) turns raw Pecan Street CSVs into feature frames (grid→`consumption`, solar→`generation`, temporal fields, weather join via `dataset/pecanstreet/weather_data/open-meteo-<loc>.csv`). `processing.py` (`Processing`, subclass of `Data`) handles NaN imputation, train/val split, scaling (default `minmax` to `[-1, 1]`), time-lag generation (default `num_lags=96` = 24h at 15-min sampling), and reshaping to `(samples, lags, features)`. The single default target is `consumption`. `LocalFileDataset` (`src/data.py`) just loads the resulting `.npy` tensors.
 
 ### Output Structure (all under `etc/`, gitignored)
-FL outputs live under the server's `--run_dir` (default `etc/fl`, the old layout). `generate_simulation.py` passes `etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (`tag` = `random` or `committee_ld<d>_<dist>_<sig>`, from the committee file name), because the old layout had neither location nor strategy in the path and each run overwrote the previous one. Results from before 2026-12-19 are still in the old layout. Inside `<run_dir>`:
+FL outputs live under the server's `--run_dir` (default `etc/fl`, the old layout). `generate_simulation.py` passes `etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (`tag` = `random`, `all` or `committee_ld<d>_<dist>_<sig>`, the last from the committee file name), because the old layout had neither location nor strategy in the path and each run overwrote the previous one. Results from before 2026-12-19 are still in the old layout. Inside `<run_dir>`:
 - `server/ckpt/<Model>/` — best global checkpoints (`.pth`, keyed by loss/round)
 - `local/ckpt/<Model>/<cid>/` — per-client local checkpoints
 - `logs/<Model>/` — `history_simulation.pkl`, `selection_log.jsonl`, per-round local loss `.npy`, `blockchain_ledger.jsonl`

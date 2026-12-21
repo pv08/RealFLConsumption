@@ -390,6 +390,36 @@ class RandomSelection(BaseSelectionStrategy):
         return "Random Selection"
 
 
+class AllSelection(BaseSelectionStrategy):
+    """Todos os clientes registrados treinam em toda rodada (FL sem selecao).
+
+    Exige `clients_per_round == required_clients` (`validate`, no inicio do servidor): com menos,
+    o rotulo "all" mentiria sobre o que rodou. Sem sorteio, entao nao depende de semente."""
+
+    def __init__(self):
+        self.selection_log = []
+        self.round_counter = 0
+
+    def validate(self, clients_per_round: int, required_clients: int):
+        if clients_per_round != required_clients:
+            raise ValueError(f"--client_strategy all exige --clients_per_round == --required_clients "
+                             f"({clients_per_round} != {required_clients}).")
+
+    def select(self, registered_clients, num_required, client_metadata=None):
+        self.round_counter += 1
+        selected = sorted(registered_clients)
+        self.selection_log.append({
+            "round": self.round_counter, "week_key": None, "metric": None,
+            "mean_cost": None, "scale": None, "normalized_cost": None,
+            "representatives": [str(c) for c in selected], "n_valid": len(selected),
+            "labels": None, "fallback": None, "legacy_stability": False,
+        })
+        return selected
+
+    def __repr__(self):
+        return "All Clients (no selection)"
+
+
 class RoundRobinSelection(BaseSelectionStrategy):
     def __init__(self):
         self.last_index = 0
