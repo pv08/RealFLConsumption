@@ -189,10 +189,12 @@ def main():
     parser.add_argument('--batch_size', type=int, default=1024)
     parser.add_argument('--num_workers', type=int, default=0)
     parser.add_argument('--clients_per_round', type=int, default=5)
-    parser.add_argument('--client_strategy', type=str, default='random', choices=['random', 'all', 'committee'],
+    parser.add_argument('--client_strategy', type=str, default='random', choices=['random', 'all', 'committee', 'performance'],
                         help="random: sorteio por rodada. all: todos os clientes da localidade treinam em "
                              "toda rodada (--clients_per_round vira o numero de clientes). committee: treinam sempre os representantes do "
-                             "JSON do cluster_latents.py (comite fixo, sem re-clusterizacao).")
+                             "JSON do cluster_latents.py (comite fixo, sem re-clusterizacao). performance: treinam os "
+                             "--clients_per_round clientes de maior loss de validacao na ultima avaliacao do modelo "
+                             "global (top-k guloso, piores primeiro).")
     parser.add_argument('--latent_dim', type=int, default=None,
                         help="committee: ld do comite (monta o caminho do JSON).")
     parser.add_argument('--committee_distance', type=str, default='euclidean-squared',
@@ -227,6 +229,9 @@ def main():
         clients_per_round = len(cids)
         log(INFO, f"--client_strategy all: clients_per_round = {clients_per_round} (todos de {args.loc}); "
                   f"--clients_per_round {args.clients_per_round} ignorado.")
+    if args.client_strategy == "performance" and not 1 <= clients_per_round <= len(cids):
+        raise SystemExit(f"--client_strategy performance exige 1 <= --clients_per_round <= {len(cids)} "
+                         f"(clientes de {args.loc}); recebido {clients_per_round}.")
     if args.client_strategy == "committee":
         committee_file, tag = resolve_committee(args.loc, cids, args.clients_per_round, args.committee_file,
                                                 args.latent_dim, args.committee_distance, args.signature)

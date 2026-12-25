@@ -8,7 +8,8 @@ from typing import Optional
 from logging import INFO, ERROR, WARNING
 from src.comm import libserver
 from src.base.selection_strategy import (RandomSelection, TimeVAE, TimeVAEWeeklyRepresentativeSelection,
-                                         CommitteeSelection, CommitteeError, AllSelection)
+                                         CommitteeSelection, CommitteeError, AllSelection,
+                                         PerformanceSelection, PerformanceError)
 from src.base.aggregation_strategy import Aggregator
 from src.fl_manager import FLServerState
 from src.utils.logger import log
@@ -40,22 +41,25 @@ def get_select_strategy(strategy: str="random", cluster_size: Optional[int]=None
         return AllSelection()
     elif strategy == "committee":
         return CommitteeSelection(committee_file=committee_file)
+    elif strategy == "performance":
+        return PerformanceSelection()
     elif strategy == "fixed-representativeness" and cluster_size is not None:
         return TimeVAE(**clustering_kwargs)
     elif strategy == "weekly-representativeness" and cluster_size is not None:
         return TimeVAEWeeklyRepresentativeSelection(rounds_per_week=rounds_per_week, **clustering_kwargs)
     else:
-        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'all', 'committee', 'fixed-representativeness', 'weekly-representativeness']")
+        raise KeyError(f"Please, select a client selection strategy valid. {strategy} do not exists. Valid options: ['random', 'all', 'committee', 'performance', 'fixed-representativeness', 'weekly-representativeness']")
 
 
 def main():
     parser = ArgumentParser()
     parser.add_argument('--host', type=str, default="127.0.0.1")
     parser.add_argument('--port', type=int, default=65432)
-    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'all', 'committee', 'fixed-representativeness', 'weekly-representativeness']. "
+    parser.add_argument('--client_strategy', type=str, default='random', help="['random', 'all', 'committee', 'performance', 'fixed-representativeness', 'weekly-representativeness']. "
                              "'all' treina todos os clientes em toda rodada (exige --clients_per_round == "
                              "--required_clients). 'committee' treina sempre os mesmos representantes, lidos "
-                             "de --committee_file.")
+                             "de --committee_file. 'performance' treina os --clients_per_round clientes de "
+                             "MAIOR loss de validacao na ultima avaliacao do modelo global (top-k guloso).")
     parser.add_argument('--committee_file', type=str, default=None,
                         help="JSON do comite fixo gerado pelo cluster_latents.py "
                              "(representative_in_<k>_clusters_ld<d>_<dist>_<sig>.json). So com "
@@ -116,7 +120,7 @@ def main():
                                    committee_file=args.committee_file)
     if isinstance(strategy, CommitteeSelection):
         strategy.validate(args.clients_per_round)
-    elif isinstance(strategy, AllSelection):
+    elif isinstance(strategy, (AllSelection, PerformanceSelection)):
         strategy.validate(args.clients_per_round, args.required_clients)
     elif args.committee_file:
         raise ValueError("--committee_file so vale com --client_strategy committee.")
@@ -153,8 +157,8 @@ def main():
                     message = key.data
                     try:
                         message.process_events(mask)
-                    except CommitteeError:
-                        # Comite incompativel com os clientes: fatal (as outras excecoes so
+                    except (CommitteeError, PerformanceError):
+                        # Comite incompativel com os clientes, ou ranking sem as losses: fatal (as outras excecoes so
                         # fecham a conexao, e o servidor ficaria esperando para sempre).
                         raise
                     except RuntimeError as e:

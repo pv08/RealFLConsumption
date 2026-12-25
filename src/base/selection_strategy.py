@@ -420,6 +420,70 @@ class AllSelection(BaseSelectionStrategy):
         return "All Clients (no selection)"
 
 
+class PerformanceError(ValueError):
+    """Selecao por performance sem os dados de que precisa. Fatal no loop do servidor, como o
+    `CommitteeError`: as demais excecoes so fecham a conexao e o servidor ficaria parado."""
+
+
+class PerformanceSelection(BaseSelectionStrategy):
+    """Treinam os `num_required` clientes em que o modelo global vai PIOR (top-k guloso).
+
+    Porta do `PerformanceBasedClientManager` do repo de referencia (branch
+    `performance-based-selection`), com uma diferenca deliberada: o sinal e a loss de VALIDACAO
+    que cada cliente devolve ao avaliar o modelo global (INITIAL_EVAL para a 1a rodada,
+    GLOBAL_EVAL da rodada anterior para as seguintes), nao a de teste — a referencia ranqueava
+    pelo teste, o que deixava o teste guiar o treino. `FLServerState.receive_metrics` grava esse
+    valor em `registered_clients[cid]["last_eval_loss"]`.
+
+    Deterministico: sem sorteio e sem exploracao; empate resolvido pelo cid (texto). Loss
+    NaN/inf conta como a pior (um cliente divergido e selecionado), com WARNING.
+    """
+
+    LOSS_KEY = "last_eval_loss"
+
+    def __init__(self):
+        self.selection_log = []
+        self.round_counter = 0
+
+    def validate(self, clients_per_round: int, required_clients: int):
+        """Checagem de partida (no inicio do servidor)."""
+        if not 1 <= clients_per_round <= required_clients:
+            raise PerformanceError(f"--client_strategy performance exige 1 <= --clients_per_round <= "
+                                   f"--required_clients ({clients_per_round}, {required_clients}).")
+
+    def select(self, registered_clients, num_required, client_metadata=None):
+        if num_required > len(registered_clients):
+            raise PerformanceError(f"--clients_per_round {num_required} maior que o numero de clientes "
+                                   f"registrados ({len(registered_clients)}).")
+        missing = sorted(str(c) for c, info in registered_clients.items()
+                         if not isinstance(info, dict) or info.get(self.LOSS_KEY) is None)
+        if missing:
+            raise PerformanceError(f"Clientes sem loss de avaliacao para o ranking: {missing}.")
+
+        self.round_counter += 1
+        losses = {c: float(registered_clients[c][self.LOSS_KEY]) for c in registered_clients}
+        non_finite = sorted(str(c) for c, v in losses.items() if not np.isfinite(v))
+        if non_finite:
+            log(WARNING, f"Loss nao finita para {non_finite}: contam como os piores no ranking.")
+        rank_key = lambda c: (-losses[c] if np.isfinite(losses[c]) else -np.inf, str(c))
+        ranking = sorted(registered_clients, key=rank_key)
+        selected = ranking[:num_required]
+        self.selection_log.append({
+            "round": self.round_counter, "week_key": None, "metric": None,
+            "mean_cost": None, "scale": None, "normalized_cost": None,
+            "representatives": [str(c) for c in selected], "n_valid": len(ranking),
+            "labels": None, "fallback": None, "legacy_stability": False,
+            "ranking": {str(c): losses[c] for c in ranking},
+            "order": "worst",
+        })
+        log(INFO, f"Selecao por performance (piores primeiro): "
+                  f"{ {str(c): round(losses[c], 6) for c in selected} }")
+        return selected
+
+    def __repr__(self):
+        return "Performance-based Selection (worst validation loss first)"
+
+
 class RoundRobinSelection(BaseSelectionStrategy):
     def __init__(self):
         self.last_index = 0

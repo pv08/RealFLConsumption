@@ -100,12 +100,14 @@ notify() {
 }
 
 if [[ ${#LOCS[@]} -eq 0 ]]; then
-    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [<loc> ...] [-epochs <n>] [-clients_per_round <n>] [-max_rounds <n>] [-gpu_slots <n>] [-models rnn lstm gru] [-strategy random|all|committee] [-latent_dim <d> ...] [-committee_distance <dist>] [-signature <sig>] [-server_seed <n>|same] [-notify] [-wandb]"
+    echo "[!] - Usage: bash $0 -loc <austin|california|newyork|puertorico> [<loc> ...] [-epochs <n>] [-clients_per_round <n>] [-max_rounds <n>] [-gpu_slots <n>] [-models rnn lstm gru] [-strategy random|all|committee|performance] [-latent_dim <d> ...] [-committee_distance <dist>] [-signature <sig>] [-server_seed <n>|same] [-notify] [-wandb]"
     exit 1
 fi
 
 case "$STRATEGY" in
-    random|all)
+    random|all|performance)
+        # performance: the clients_per_round with the worst validation loss of the last global
+        # evaluation train (greedy top-k, no randomness in the selection itself).
         # all: every client of the location trains every round; generate_simulation.py sets
         # clients_per_round to the location's client count (california 23, the others 25).
         # -clients_per_round still enters the client seed, so 'all' shares the seed of the
@@ -123,7 +125,7 @@ case "$STRATEGY" in
         fi
         ;;
     *)
-        echo "[!] - Unknown strategy '$STRATEGY'. Valid options: random, all, committee"
+        echo "[!] - Unknown strategy '$STRATEGY'. Valid options: random, all, committee, performance"
         exit 1
         ;;
 esac
@@ -210,7 +212,7 @@ for MODEL in "${MODELS[@]}"; do
     STRATEGY_ARGS="--client_strategy $STRATEGY"
     TAG="$STRATEGY"
     LABEL="${LOC} ${MODEL}"
-    [[ "$STRATEGY" == "all" ]] && LABEL="${LABEL} all"
+    [[ "$STRATEGY" == "all" || "$STRATEGY" == "performance" ]] && LABEL="${LABEL} ${STRATEGY}"
     if [[ "$STRATEGY" == "committee" ]]; then
         STRATEGY_ARGS="$STRATEGY_ARGS --latent_dim $LD --committee_distance $COMMITTEE_DISTANCE --signature $SIGNATURE"
         TAG="committee_ld${LD}_${COMMITTEE_DISTANCE}_${SIGNATURE}"

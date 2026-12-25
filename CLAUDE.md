@@ -34,7 +34,7 @@ python app-server.py \
   --required_clients 5 \
   --clients_per_round 3 \
   --max_rounds 10 \
-  --client_strategy random \      # or: all | committee (+ --committee_file) | fixed-representativeness | weekly-representativeness
+  --client_strategy random \      # or: all | performance | committee (+ --committee_file) | fixed-representativeness | weekly-representativeness
   --aggregation fedavg            # or: avg | medianavg | fedprox | fedadagrad | fedyogi | fedadam | fedavgm
   # add --optimize_clients to enable per-client Optuna hyperparameter search
 
@@ -53,14 +53,14 @@ python app-client.py \
 ```bash
 python generate_simulation.py --loc austin --model_name lstm \
   --max_rounds 10 --epochs 200 --clients_per_round 5 [--optimize_clients] \
-  [--client_strategy all] \
+  [--client_strategy all | --client_strategy performance] \
   [--client_strategy committee --latent_dim 2 [--committee_distance euclidean-squared] [--signature test_curve] | --committee_file <json>]
-# writes docker-compose.gpu.<model>.<loc>.<tag>.seed<seed>.yml  (tag = random | all | committee_ld<d>_<dist>_<sig>)
+# writes docker-compose.gpu.<model>.<loc>.<tag>.seed<seed>.yml  (tag = random | all | performance | committee_ld<d>_<dist>_<sig>)
 
 docker compose -f docker-compose.gpu.lstm.austin.random.seed0.yml up --build
 
 # batch: one simulation per (loc x ld x model), same client seed per model across loc/ld/strategies
-bash run_all_models.sh -loc austin [california ...] [-models rnn lstm gru] [-strategy random|all|committee] [-latent_dim 2 8 16 32 64 96] \
+bash run_all_models.sh -loc austin [california ...] [-models rnn lstm gru] [-strategy random|all|committee|performance] [-latent_dim 2 8 16 32 64 96] \
   [-committee_distance euclidean-squared] [-signature test_curve] [-server_seed <n>|same] \
   [-epochs 200] [-clients_per_round 5] [-max_rounds 10] [-gpu_slots 1] [-notify] [-wandb]
 ```
@@ -110,11 +110,23 @@ The `check_task(client_id, message_obj)` method is the router that maps `(phase,
 |---|---|---|
 | `random` | `RandomSelection` | Uniform random sample each round |
 | `all` | `AllSelection` | Every registered client trains every round (no selection); the server refuses `--clients_per_round` ≠ `--required_clients` |
+| `performance` | `PerformanceSelection` | The `clients_per_round` clients with the **highest validation loss** in the last evaluation of the global model train (greedy top-k, ties by cid, no randomness); see below |
 | `committee` | `CommitteeSelection` | **The thesis flow.** Always the same representatives, read from the `cluster_latents.py` JSON (`--committee_file`); no latents requested, no re-clustering, no checking of the committee during the run (decided 2026-12-19) |
 | `fixed-representativeness` | `TimeVAE` | Cluster clients by latent signature **once**, cache the committee permanently |
 | `weekly-representativeness` | `TimeVAEWeeklyRepresentativeSelection` | Re-cluster every `rounds_per_week` rounds |
 
 TimeVAE strategies sweep 8 distance metrics (euclidean, squared-euclidean, manhattan, cosine, hassanat, minkowski, chebyshev, canberra) and pick the one with the best **bootstrap centroid stability** (`BaseClustering.centroid_stability` in `src/base/clustering.py`), then take the medoid of each cluster as its representative. `BaseClustering` wraps agglomerative clustering on a precomputed distance matrix and enforces `min_cluster_size` by stealing members from larger clusters.
+
+#### Performance-based selection (`performance`)
+
+Port of the reference repo's `PerformanceBasedClientManager` (FederatedLearning-Consumption-Forecasting, branch `performance-based-selection`, never merged into its `main`). `PerformanceSelection` (`selection_strategy.py`) ranks the clients by `registered_clients[cid]["last_eval_loss"]`, which `FLServerState.receive_metrics` writes from the `loss` each client returns when it evaluates the global model. That is the client's **validation** set (`ClientLearning.evaluate` uses `val_dataset`). Round 1 is ranked on INITIAL_EVAL (the random initial model), and every later round on the previous round's GLOBAL_EVAL. The worst `clients_per_round` train. **Deliberate difference from the reference:** the reference ranked on the *test* loss, which let the test set steer training. Here the test set is never used for selection. Other behavior:
+- Purely greedy and deterministic, so the server seed does not affect who is selected; it still sets the global model init. Ties are broken by cid as a string.
+- A NaN/inf loss counts as the worst and logs a WARNING.
+- There are no flags. Choosing the best clients instead, ε-exploration or another metric were all left out on 2026-12-25.
+- Fail-loud checks raise `PerformanceError` (a `ValueError`), which `app-server.py` re-raises like `CommitteeError`. They fire when `--clients_per_round` is outside `[1, --required_clients]` (`validate`, at server start; `generate_simulation.py` checks against the location's client count) and when a registered client has no loss at `select`.
+- `selection_log.jsonl` gets `ranking` (`{cid: loss}`, descending) and `order: "worst"` on every line.
+
+Test: `python tools/test_performance_selection.py` (CPU, fake clients).
 
 #### Fixed committee from the offline clustering (`committee`) — the thesis flow
 
@@ -234,7 +246,7 @@ Unlike the FL script it **cannot** use `--exit-code-from` / `--abort-on-containe
 `participant_preprocessing.py` (`ParticipantData`) turns raw Pecan Street CSVs into feature frames (grid→`consumption`, solar→`generation`, temporal fields, weather join via `dataset/pecanstreet/weather_data/open-meteo-<loc>.csv`). `processing.py` (`Processing`, subclass of `Data`) handles NaN imputation, train/val split, scaling (default `minmax` to `[-1, 1]`), time-lag generation (default `num_lags=96` = 24h at 15-min sampling), and reshaping to `(samples, lags, features)`. The single default target is `consumption`. `LocalFileDataset` (`src/data.py`) just loads the resulting `.npy` tensors.
 
 ### Output Structure (all under `etc/`, gitignored)
-FL outputs live under the server's `--run_dir` (default `etc/fl`, the old layout). `generate_simulation.py` passes `etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (`tag` = `random`, `all` or `committee_ld<d>_<dist>_<sig>`, the last from the committee file name), because the old layout had neither location nor strategy in the path and each run overwrote the previous one. Results from before 2026-12-19 are still in the old layout. Inside `<run_dir>`:
+FL outputs live under the server's `--run_dir` (default `etc/fl`, the old layout). `generate_simulation.py` passes `etc/fl/<loc>/<tag>/cseed<c>-sseed<s>` (`tag` = `random`, `all`, `performance` or `committee_ld<d>_<dist>_<sig>`, the last from the committee file name), because the old layout had neither location nor strategy in the path and each run overwrote the previous one. Results from before 2026-12-19 are still in the old layout. Inside `<run_dir>`:
 - `server/ckpt/<Model>/` — best global checkpoints (`.pth`, keyed by loss/round)
 - `local/ckpt/<Model>/<cid>/` — per-client local checkpoints
 - `logs/<Model>/` — `history_simulation.pkl`, `selection_log.jsonl`, per-round local loss `.npy`, `blockchain_ledger.jsonl`
@@ -254,7 +266,7 @@ These are things that will bite during new implementations — verify against th
 - **Aggregator hyperparameters are initialized as a side effect of `__repr__()`.** `self.mu/rho/beta_1/eta/tau/...` are only set inside `Aggregator.__repr__`. It works today only because `FLServerState.__init__` logs `repr(self.aggr_strategy)` at startup. Do **not** remove that log call, or move the assignments into `__init__`, or stateful aggregators will `AttributeError` in `aggregate()`.
 - **`weekly-representativeness` is now wired end-to-end** (branch `feature/timevae-selection`). The server sends `latent_mode="weekly"` at `INITIAL_EVAL`, the client's `get_latent_space(..., mode="weekly", samples_per_week=...)` emits a per-week dict `{"week_N": vector}`, and `TimeVAEWeeklyRepresentativeSelection.select()` indexes it (clamping `week_idx` to the max available week). See "TimeVAE selection — end-to-end flow" above. A client whose data yields fewer weeks than a given round's window is skipped for that window; if too few remain it still falls back to random.
 - **`--optimize` across parallel clients relies on `optuna_db/` NOT being mounted.** `optimize_generative_timevae` uses one SQLite file per location (`optuna_db/timevae_generation_<loc>.db`), separated only logically by `study_name` (`gen_study_<cid>_<split>`). The TimeVAE compose deliberately mounts only `./etc`, `./lock_dir` and `./dataset`, so each container gets a private, ephemeral DB and there is no contention. Mounting `optuna_db/` to persist the studies would put N concurrent writers on one SQLite file (`database is locked`) — switch to a per-client DB file first.
-- **`RoundRobinSelection` exists but is unreachable.** It's defined in `selection_strategy.py` but not wired into `get_select_strategy()` in `app-server.py`; only `random`/`fixed-representativeness`/`weekly-representativeness` are selectable.
+- **`RoundRobinSelection` exists but is unreachable.** It's defined in `selection_strategy.py` but not wired into `get_select_strategy()` in `app-server.py`; only `random`/`all`/`performance`/`committee`/`fixed-representativeness`/`weekly-representativeness` are selectable.
 - **Batch scripts pick the interpreter themselves** (`tools/python_env.sh`, sourced by `run_all_models.sh`, `run_all_timevae.sh`, `run_all_clustering.sh`, `migrate_to_numpy.sh`): `$PYTHON` if set, else `python`, else `python3`, and they abort **before the first run** if it cannot import the entry point (`generate_simulation`, …). They used to call bare `python`, which is missing when the conda env (`FLConsumption`) is not active or the system only has `python3` — every compose then failed to generate, one after the other. The host needs the project deps (the generators import `src.utils.functions` → matplotlib/torch) even though training runs in Docker.
 - **Determinism requires a CUBLAS env var on GPU.** `seed_all()` calls `torch.use_deterministic_algorithms(True)`. On CUDA this needs `CUBLAS_WORKSPACE_CONFIG=:4096:8` (set only in the *client* Docker env in `generate_simulation.py`). Local GPU runs may crash without exporting it.
 - **WandB logging is entirely commented out.** Every `wandb.init/log` block in `fl_manager.py` and `client_learning.py` is disabled, even though `WANDB_*` args/env are still wired. Re-enabling means uncommenting those blocks, not just setting env vars.

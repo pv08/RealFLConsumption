@@ -311,6 +311,10 @@ class FLServerState:
 
         if client_id not in self.evaluations_received:
             self.evaluations_received[client_id] = metrics
+            # Ultima loss (validacao do cliente sob o modelo global) — o sinal do ranking da
+            # PerformanceSelection. Gravada so na 1a mensagem da fase, como as metricas.
+            if client_id in self.registered_clients and metrics.get("loss") is not None:
+                self.registered_clients[client_id]["last_eval_loss"] = metrics["loss"]
             log(INFO, f"Metrics from client {client_id} on fase {self.phase}: {metrics} ")
 
             # Se todos avaliaram
