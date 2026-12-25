@@ -89,9 +89,13 @@ if [[ -f .env ]]; then
     set +a
 fi
 
+source "$(dirname "${BASH_SOURCE[0]}")/tools/python_env.sh"
+resolve_python
+check_python_module generate_simulation
+
 notify() {
     if [[ "$NOTIFY" == "true" ]]; then
-        python3 -m src.utils.notifier "$1"
+        "$PYTHON" -m src.utils.notifier "$1"
     fi
 }
 
@@ -142,7 +146,7 @@ echo "[!] - Models: ${MODELS[*]} | Strategy: $STRATEGY${LATENT_DIMS[0]:+ | laten
 # Fail fast: with -notify but no webhook, every notification used to be dropped silently.
 # The start message also confirms right away that the webhook works.
 if [[ "$NOTIFY" == "true" ]]; then
-    if ! python3 -m src.utils.notifier --check; then
+    if ! "$PYTHON" -m src.utils.notifier --check; then
         echo "[!] - -notify was passed but NOTIFY_WEBHOOK_URL is not set (environment or .env). Aborting."
         exit 1
     fi
@@ -219,7 +223,7 @@ for MODEL in "${MODELS[@]}"; do
     echo "------------------------------------------------"
     echo "[$RUN/$TOTAL] - Generating simulation for model=${MODEL} loc=${LOC} strategy=${TAG} seed=${SEED}"
 
-    python generate_simulation.py --loc "$LOC" --model_name "$MODEL" --seed "$SEED" $SERVER_SEED_ARG \
+    "$PYTHON" generate_simulation.py --loc "$LOC" --model_name "$MODEL" --seed "$SEED" $SERVER_SEED_ARG \
         --epochs "$EPOCHS" --clients_per_round "$CLIENTS_PER_ROUND" --max_rounds "$MAX_ROUNDS" \
         --gpu_slots "$GPU_SLOTS" $STRATEGY_ARGS $NOTIFY_ARG $WANDB_ARG
 

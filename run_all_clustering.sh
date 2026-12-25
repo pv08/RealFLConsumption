@@ -34,7 +34,6 @@ X_CHANNEL=""
 LEGACY=false
 PLOTS=true
 NOTIFY=false
-PYTHON=${PYTHON:-python}
 
 VALID_LOCS=(austin california newyork puertorico)
 VALID_SIGNATURES=(test_curve test_full weekly_concat fixed)
@@ -109,13 +108,17 @@ if [[ -f .env ]]; then
     source .env
     set +a
 fi
+
+source "$(dirname "${BASH_SOURCE[0]}")/tools/python_env.sh"
+resolve_python
+check_python_module cluster_latents
 notify() {
     if [[ "$NOTIFY" == "true" ]]; then
-        python3 -m src.utils.notifier "$1"
+        "$PYTHON" -m src.utils.notifier "$1"
     fi
 }
 if [[ "$NOTIFY" == "true" ]]; then
-    if ! python3 -m src.utils.notifier --check; then
+    if ! "$PYTHON" -m src.utils.notifier --check; then
         echo "[!] - -notify was passed but NOTIFY_WEBHOOK_URL is not set (environment or .env). Aborting."
         exit 1
     fi

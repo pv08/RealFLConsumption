@@ -23,6 +23,10 @@ fi
 echo "[!] - Initiating migration from CSV to Numpy"
 echo "[!] - Target location: $TARGET_LOC"
 
+source "$(dirname "${BASH_SOURCE[0]}")/tools/python_env.sh"
+resolve_python
+check_python_module migrate_data_numpy
+
 # Lista de IDs (Copiada do seu entrypoint)
 AUSTIN_LIST=(8156 2335 9922 3039 4031 8386 7951 3538 9160 5746 1642 6139 2361 3456 9019 661 2818 7800 7536 4767 8565 4373 7901 7719 9278)
 NY_LIST=(1417 142 3000 3996 4550 2096 5058 387 2318 5997 5982 914 4283 3700 3517 3488 27 5587 1240 2358 558 5679 1222 950 9053)
@@ -54,7 +58,7 @@ for CLIENT_ID in "${ID_LIST[@]}"; do
     echo "[$CURRENT/$TOTAL] Processing Cliente ID: $CLIENT_ID ..."
 
     # Chama o script Python worker passando o ID e a Localidade
-    python migrate_data_numpy.py --loc $TARGET_LOC --filter_bs "$CLIENT_ID" --data_path "dataset/pecanstreet/15min/${TARGET_LOC}/train/" --test_path "dataset/pecanstreet/15min/${TARGET_LOC}/test/"\
+    "$PYTHON" migrate_data_numpy.py --loc $TARGET_LOC --filter_bs "$CLIENT_ID" --data_path "dataset/pecanstreet/15min/${TARGET_LOC}/train/" --test_path "dataset/pecanstreet/15min/${TARGET_LOC}/test/"\
 
 
     # Verifica se o python rodou com sucesso (Exit Code 0)

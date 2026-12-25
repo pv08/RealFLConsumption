@@ -124,9 +124,13 @@ if [[ -f .env ]]; then
     set +a
 fi
 
+source "$(dirname "${BASH_SOURCE[0]}")/tools/python_env.sh"
+resolve_python
+check_python_module generate_timevae_experiments
+
 notify() {
     if [[ "$NOTIFY" == "true" ]]; then
-        python3 -m src.utils.notifier "$1"
+        "$PYTHON" -m src.utils.notifier "$1"
     fi
 }
 
@@ -162,7 +166,7 @@ echo "[!] - GPU slots: $GPU_SLOTS | TimeVAE epochs: $TIMEVAE_EPOCHS | Regressor 
 # Fail fast: with -notify but no webhook, every notification used to be dropped silently.
 # The start message also confirms right away that the webhook works.
 if [[ "$NOTIFY" == "true" ]]; then
-    if ! python3 -m src.utils.notifier --check; then
+    if ! "$PYTHON" -m src.utils.notifier --check; then
         echo "[!] - -notify was passed but NOTIFY_WEBHOOK_URL is not set (environment or .env). Aborting."
         exit 1
     fi
@@ -261,7 +265,7 @@ for MODEL in "${MODELS[@]}"; do
     echo "------------------------------------------------"
     echo "[$CURRENT/$TOTAL] - Generating TimeVAE experiments for model=${MODEL} loc=${LOC}"
 
-    python generate_timevae_experiments.py --loc "$LOC" --model_name "$MODEL" \
+    "$PYTHON" generate_timevae_experiments.py --loc "$LOC" --model_name "$MODEL" \
         --seed "$SEED" --gpu_slots "$GPU_SLOTS" \
         --timevae_epochs "$TIMEVAE_EPOCHS" --r_epochs "$R_EPOCHS" \
         --mode "$MODE" \
