@@ -13,7 +13,8 @@ Produtos, em `etc/TimeVAE/<loc>/results/clusters/` (equivalente na referência e
   - latent_dimensions_evaluation_<dist>{tag}_k<k>.csv (latent_dimensions_evaluation_<dist>.csv)
   - latent_dimensions_evaluation_all_metrics{tag}_k<k>.csv (o mesmo, montado no notebook)
   - representative_in_<k>_clusters_ld<d>_<dist>{tag}.json (representative_in_<k>_clusters, lido pelo FL)
-onde {tag} = {sufixo}_<assinatura>[_legacy]. Ld ou cliente faltando é listado e pulado.
+onde {tag} = {sufixo}_<assinatura>[_legacy][_<norm>][_xc<n>][_<método/linkage>] (ver `run_tag`;
+as execuções com os padrões mantêm os nomes de antes). Ld ou cliente faltando é listado e pulado.
 
 Exemplo:
     python cluster_latents.py --loc austin --latent_dims 2 8 16 32 64 96
@@ -28,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from src.base import latent_clustering as lc
+from src.base.clustering import CLUSTERING_METHODS
 from src.base.selection_strategy import DISTANCE_FUNCTIONS, LEGACY_DISTANCE_FUNCTIONS
 from src.utils.functions import get_available_clients_location, mkdir_if_not_exists
 from src.utils.logger import log
@@ -55,8 +57,31 @@ def build_parser():
     p.add_argument("--n_clusters", type=int, default=5, help="Grupos = tamanho do comitê (referência: 5).")
     p.add_argument("--min_cluster_size", type=int, default=3, help="Referência: 3.")
     p.add_argument("--n_bootstrap", type=int, default=100, help="Reamostragens da estabilidade (referência: 100).")
-    p.add_argument("--linkage", type=str, default="average", choices=["average", "complete", "single"],
-                   help="Linkage do aglomerativo (referência: average; 'ward' exige euclidiana e não se aplica).")
+    p.add_argument("--linkage", type=str, default="average",
+                   choices=["average", "complete", "single", "ward"],
+                   help="Linkage do aglomerativo (referência: average). 'ward' agrupa pelas "
+                        "coordenadas e só vale com euclidean/euclidean-squared: com --distances all, "
+                        "a varredura fica nessas duas. Ignorado nos k-medoids.")
+    p.add_argument("--method", type=str, default="agglomerative",
+                   choices=list(CLUSTERING_METHODS),
+                   help="agglomerative = o da referência (com --linkage); kmedoids = k-medoids "
+                        "sobre a matriz de distâncias; balanced_kmedoids = k-medoids com no máximo "
+                        "ceil(n/k) clientes por grupo. --min_cluster_size vale nos três.")
+    p.add_argument("--signature_norm", type=str, default="none", choices=list(lc.SIGNATURE_NORMS),
+                   help="Padronização das assinaturas antes do clustering: none; zcli = cada "
+                        "assinatura pelo próprio vetor (média 0, desvio 1: tira o nível e a escala "
+                        "arbitrários de cada VAE; use com --exclude_collapsed); zfeat = cada "
+                        "coordenada sobre os clientes.")
+    p.add_argument("--exclude_collapsed", action="store_true",
+                   help="Tira do clustering os clientes com menos de --min_active_units dimensões "
+                        "latentes ativas (colapso posterior). No JSON do comitê eles ficam com "
+                        "cluster -1 e nunca são representantes; a simulação continua a avaliá-los.")
+    p.add_argument("--min_active_units", type=int, default=1,
+                   help="Com --exclude_collapsed: mínimo de dimensões ativas (1 = tira só o "
+                        "colapso total).")
+    p.add_argument("--active_var_threshold", type=float, default=lc.ACTIVE_VAR_THRESHOLD,
+                   help="Dimensão ativa = var(z_mean) nas janelas de treino acima deste valor (a "
+                        "definição de `active_units` do eval_timevae.py).")
     p.add_argument("--legacy_stability", action="store_true",
                    help="Reproduz a referência: custo de estabilidade euclidiano (cdist) seja qual "
                         "for a distância, cosseno como similaridade e hassanat sem o ramo negativo.")
@@ -80,14 +105,40 @@ def build_parser():
     return p
 
 
-def resolve_distances(names, legacy):
+WARD_DISTANCE_NAMES = ("euclidean", "euclidean-squared")
+
+
+def resolve_distances(names, legacy, ward=False):
     available = LEGACY_DISTANCE_FUNCTIONS if legacy else DISTANCE_FUNCTIONS
     if names == ["all"]:
+        if ward:
+            log(INFO, f"linkage ward: varredura restrita a {list(WARD_DISTANCE_NAMES)}")
+            return {n: available[n] for n in WARD_DISTANCE_NAMES}
         return dict(available)
     unknown = [n for n in names if n not in available]
     if unknown:
         raise SystemExit(f"Distância(s) {unknown} inválida(s). Opções: {sorted(available)}")
+    if ward and any(n not in WARD_DISTANCE_NAMES for n in names):
+        raise SystemExit(f"--linkage ward só vale com {list(WARD_DISTANCE_NAMES)}; pedidas: {names}")
     return {n: available[n] for n in names}
+
+
+def run_tag(args):
+    """Sufixo dos produtos. Cada opção fora do padrão entra no nome, para que uma execução não
+    sobrescreva a outra; com todos os padrões o nome é o de antes destas opções."""
+    tag = f"{args.suffix}_{args.signature}" + ("_legacy" if args.legacy_stability else "")
+    if args.signature_norm != "none":
+        tag += f"_{args.signature_norm}"
+    if args.exclude_collapsed:
+        tag += f"_xc{args.min_active_units}"
+        if args.active_var_threshold != lc.ACTIVE_VAR_THRESHOLD:
+            tag += f"-t{args.active_var_threshold:g}"
+    if args.method == "agglomerative":
+        if args.linkage != "average":
+            tag += f"_{args.linkage}"
+    else:
+        tag += {"kmedoids": "_kmedoids", "balanced_kmedoids": "_bkmedoids"}[args.method]
+    return tag
 
 
 def jsonable(o):
@@ -150,17 +201,23 @@ def make_figures(args, df, by_dim, fig_payloads, committees, tag, out_dir):
 def main():
     args = build_parser().parse_args()
     log(INFO, f"cluster_latents: {vars(args)}")
-    distances = resolve_distances(args.distances, args.legacy_stability)
+    ward = args.method == "agglomerative" and args.linkage == "ward"
+    if args.method != "agglomerative" and args.linkage != "average":
+        log(WARNING, f"--linkage {args.linkage} ignorado com --method {args.method}")
+    if args.min_active_units < 1:
+        raise SystemExit("--min_active_units precisa ser >= 1")
+    distances = resolve_distances(args.distances, args.legacy_stability, ward)
     if args.committee_distance != "auto" and args.committee_distance not in distances:
         raise SystemExit(f"--committee_distance {args.committee_distance} não está entre as "
                          f"distâncias varridas {sorted(distances)}")
 
-    tag = f"{args.suffix}_{args.signature}" + ("_legacy" if args.legacy_stability else "")
+    tag = run_tag(args)
     out_dir = f"etc/TimeVAE/{args.loc}/results/clusters"
     mkdir_if_not_exists(out_dir)
     expected = {str(c) for c in get_available_clients_location(args.loc)}
 
     rows, by_dim, configs, failed, skipped_dims, fig_payloads = [], {}, {}, {}, {}, {}
+    excluded_by_dim = {}
     for ld in args.latent_dims:
         try:
             payloads, config = lc.load_latents(args.loc, ld, args.suffix)
@@ -169,6 +226,18 @@ def main():
             skipped_dims[ld] = str(exc)
             continue
         sigs, fails = lc.build_signatures(payloads, args.signature)
+        excluded = {}
+        if args.exclude_collapsed:
+            excluded = lc.collapsed_clients(payloads, sorted(sigs), args.min_active_units,
+                                            args.active_var_threshold)
+            for cid in excluded:
+                del sigs[cid]
+            if excluded:
+                log(WARNING, f"ld{ld}: {len(excluded)} cliente(s) em colapso fora do clustering "
+                             f"(cluster -1 no comitê): {', '.join(sorted(excluded))}")
+        excluded_by_dim[ld] = excluded
+        sigs, norm_fails = lc.normalize_signatures(sigs, args.signature_norm)
+        fails.update(norm_fails)
         missing = sorted(expected - set(payloads))
         for cid in missing:
             fails[cid] = "sem .pkl (gerador ainda não treinado/extraído)"
@@ -199,10 +268,14 @@ def main():
                   f"{len(next(iter(sigs.values())))} valores; varrendo {len(distances)} distância(s)")
         for row in lc.evaluate_latent_dim(sigs, distances, args.n_clusters, args.min_cluster_size,
                                           args.n_bootstrap, args.linkage, args.legacy_stability,
-                                          args.seed):
+                                          args.seed, args.method):
             rows.append({"latent_dim": ld, "signature": args.signature, "loc": args.loc,
                          "n_clusters": args.n_clusters, "min_cluster_size": args.min_cluster_size,
                          "n_bootstrap": args.n_bootstrap, "linkage": args.linkage,
+                         "method": args.method, "signature_norm": args.signature_norm,
+                         "exclude_collapsed": args.exclude_collapsed,
+                         "min_active_units": args.min_active_units if args.exclude_collapsed else None,
+                         "excluded_cids": sorted(excluded),
                          "legacy_stability": args.legacy_stability, "seed": args.seed,
                          "gen_epochs": config.get("epochs"), "gen_seed": config.get("seed"),
                          **row})
@@ -214,6 +287,7 @@ def main():
     fail_path = f"{out_dir}/failed_cids_{args.loc}{tag}.json"
     with open(fail_path, "w") as f:
         json.dump({"failed": {str(k): v for k, v in failed.items()},
+                   "excluded": {str(k): v for k, v in excluded_by_dim.items() if v},
                    "skipped_latent_dims": {str(k): v for k, v in skipped_dims.items()}},
                   f, indent=2)
     if not rows:
@@ -221,7 +295,7 @@ def main():
 
     # --- CSVs de avaliação (um por distância + todos) ---------------------------------------
     df = pd.DataFrame(rows)
-    for col in ("clusters", "representatives", "cids", "cluster_sizes"):
+    for col in ("clusters", "representatives", "cids", "cluster_sizes", "excluded_cids"):
         df[col] = df[col].apply(lambda v: json.dumps(v) if isinstance(v, list) else v)
     df = df[REFERENCE_COLUMNS + [c for c in df.columns if c not in REFERENCE_COLUMNS]]
     k = f"_k{args.n_clusters}"
@@ -243,7 +317,12 @@ def main():
             "n_clusters": args.n_clusters, "min_cluster_size": args.min_cluster_size,
             "linkage": args.linkage, "n_bootstrap": args.n_bootstrap,
             "legacy_stability": args.legacy_stability, "committee_distance": args.committee_distance,
-            "generator_config": configs[ld]})
+            **({"method": args.method} if args.method != "agglomerative" else {}),
+            **({"signature_norm": args.signature_norm} if args.signature_norm != "none" else {}),
+            **({"exclude_collapsed": True, "min_active_units": args.min_active_units,
+                "active_var_threshold": args.active_var_threshold}
+               if args.exclude_collapsed else {}),
+            "generator_config": configs[ld]}, excluded=excluded_by_dim.get(ld))
         path = (f"{out_dir}/representative_in_{args.n_clusters}_clusters_ld{ld}_"
                 f"{row['distance_fn']}{tag}.json")
         with open(path, "w") as f:
@@ -265,6 +344,10 @@ def main():
               f"| silhueta {row['silhouette_score']:.3f} -> {os.path.basename(path)}")
     if skipped_dims:
         print(f"latent_dims pulados: {sorted(skipped_dims)} (motivos em {os.path.basename(fail_path)})")
+    sim_sig = f"{args.signature}{tag[len(f'{args.suffix}_{args.signature}'):]}"
+    if args.suffix == "" and sim_sig != args.signature:
+        print(f"\nNo FL: generate_simulation.py --client_strategy committee --signature {sim_sig} "
+              f"(ou --committee_file com o caminho acima).")
     print(f"\nProdutos em {out_dir}/: {os.path.basename(all_path)}, "
           f"{os.path.basename(lat_path)}, {os.path.basename(fail_path)}")
 

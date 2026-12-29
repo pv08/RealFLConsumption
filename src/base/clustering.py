@@ -182,12 +182,90 @@ def canberra_distance(p1: np.ndarray, p2: np.ndarray) -> float:
     return canberra(p1, p2)
 
 
+CLUSTERING_METHODS = ("agglomerative", "kmedoids", "balanced_kmedoids")
+
+# Distancias sob as quais o ward faz sentido: ele agrupa pela variancia euclidiana das
+# COORDENADAS (nao aceita matriz pre-computada), entao so e coerente com a familia euclidiana.
+WARD_DISTANCES = (euclidean_distance, squared_euclidean_distance)
+
+
+def _medoid(D: np.ndarray, members: np.ndarray) -> int:
+    """Indice (global) do membro de menor soma de distancias aos demais do grupo."""
+    return int(members[D[np.ix_(members, members)].sum(axis=1).argmin()])
+
+
+def kmedoids(D: np.ndarray, n_clusters: int, n_init: int = 20, max_iter: int = 100,
+             random_state: int = 0, capacity: Optional[int] = None):
+    """k-medoids por alternancia (Park & Jun, 2009) sobre a matriz de distancias `D`.
+
+    Alterna: (1) atribui cada ponto ao medoide mais proximo; (2) troca o medoide de cada grupo
+    pelo membro de menor soma de distancias. Repete ate os medoides pararem; fica com a melhor
+    de `n_init` inicializacoes (menor custo total).
+
+    `capacity` (k-medoids BALANCEADO): no maximo `capacity` pontos por grupo. A etapa (1) vira um
+    problema de atribuicao resolvido pelo hungaro (`linear_sum_assignment`) sobre o custo com
+    cada medoide replicado `capacity` vezes — e o otimo exato da atribuicao com capacidade.
+
+    Devolve (labels, medoides). Pontos repetidos (reamostragem bootstrap) sao tratados: os
+    medoides iniciais sao sorteados entre pontos DISTINTOS, e um grupo que esvazie mantem o
+    medoide anterior."""
+    n = len(D)
+    if not 1 <= n_clusters <= n:
+        raise ValueError(f"n_clusters={n_clusters} fora de [1, {n}]")
+    if capacity is not None and capacity * n_clusters < n:
+        raise ValueError(f"capacity={capacity} x n_clusters={n_clusters} < {n} pontos")
+    # Representante de cada grupo de pontos identicos (distancia 0 entre si).
+    distinct = [i for i in range(n) if not np.any(D[i, :i] == 0)]
+    if len(distinct) < n_clusters:
+        raise ValueError(f"So {len(distinct)} pontos distintos para {n_clusters} grupos")
+    rng = np.random.RandomState(random_state)
+    best = None
+    for _ in range(n_init):
+        medoids = list(rng.choice(distinct, n_clusters, replace=False))
+        for _ in range(max_iter):
+            if capacity is None:
+                labels = D[:, medoids].argmin(axis=1)
+            else:
+                cost = np.repeat(D[:, medoids], capacity, axis=1)
+                rows, cols = linear_sum_assignment(cost)
+                labels = np.empty(n, dtype=int)
+                labels[rows] = cols // capacity
+            new = [_medoid(D, np.where(labels == k)[0]) if np.any(labels == k) else medoids[k]
+                   for k in range(n_clusters)]
+            if new == medoids:
+                break
+            medoids = new
+        total = float(D[np.arange(n), np.asarray(medoids)[labels]].sum())
+        if best is None or total < best[0]:
+            best = (total, labels.copy(), list(medoids))
+    return best[1], best[2]
+
+
 class BaseClustering(BaseEstimator, ClusterMixin):
-    def __init__(self, n_clusters: int, distance_fn: Callable[[float, float], float], linkage: str='average', min_cluster_size: int=3):
+    """Clustering de clientes sobre a matriz de distancias de `distance_fn`.
+
+    `method`:
+      - `agglomerative` (padrao, o da referencia): `AgglomerativeClustering` com `linkage`
+        average/complete/single sobre a matriz pre-computada; `ward` usa as coordenadas e so
+        vale com distancia euclidiana ou euclidiana-quadrada (os rotulos sao os mesmos nas duas;
+        a distancia ainda define o custo de estabilidade, os representantes e a silhueta).
+      - `kmedoids`: k-medoids sobre a matriz; `linkage` e ignorado.
+      - `balanced_kmedoids`: k-medoids com no maximo ceil(n/k) membros por grupo.
+    Em todos, `_enforce_min_cluster_size` roda depois (no balanceado ele so age se ceil(n/k)
+    deixar algum grupo abaixo do minimo). `random_state` so afeta os k-medoids."""
+
+    def __init__(self, n_clusters: int, distance_fn: Callable[[float, float], float], linkage: str='average',
+                 min_cluster_size: int=3, method: str='agglomerative', random_state: int=0):
+        if method not in CLUSTERING_METHODS:
+            raise ValueError(f"method '{method}' invalido. Opcoes: {CLUSTERING_METHODS}")
+        if method == "agglomerative" and linkage == "ward" and distance_fn not in WARD_DISTANCES:
+            raise ValueError("linkage 'ward' exige distancia euclidiana ou euclidiana-quadrada")
         self.n_clusters = n_clusters
         self.distance_fn = distance_fn
         self.linkage = linkage
         self.min_cluster_size = min_cluster_size
+        self.method = method
+        self.random_state = random_state
         self.labels_ = None
         self.X_ = None
 
@@ -204,13 +282,22 @@ class BaseClustering(BaseEstimator, ClusterMixin):
     def fit(self, X: np.ndarray, y: Optional[np.ndarray]=None):
         self.X_ = X
         dist_matrix =self._compute_distance_matrix(X)
-        model = AgglomerativeClustering(
-            n_clusters=self.n_clusters,
-            metric='precomputed',
-            linkage=self.linkage
-        )
-
-        labels = model.fit_predict(dist_matrix)
+        if self.method == "kmedoids":
+            labels, _ = kmedoids(dist_matrix, self.n_clusters, random_state=self.random_state)
+        elif self.method == "balanced_kmedoids":
+            capacity = int(np.ceil(len(X) / self.n_clusters))
+            labels, _ = kmedoids(dist_matrix, self.n_clusters, random_state=self.random_state,
+                                 capacity=capacity)
+        elif self.linkage == "ward":
+            labels = AgglomerativeClustering(n_clusters=self.n_clusters,
+                                             linkage="ward").fit_predict(X)
+        else:
+            model = AgglomerativeClustering(
+                n_clusters=self.n_clusters,
+                metric='precomputed',
+                linkage=self.linkage
+            )
+            labels = model.fit_predict(dist_matrix)
         self.labels_ = self._enforce_min_cluster_size(labels)
         return self
 

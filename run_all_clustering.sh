@@ -6,6 +6,8 @@
 #   bash run_all_clustering.sh                                   # 4 localidades x test_curve x 8 distancias
 #   bash run_all_clustering.sh -loc austin -signatures test_curve weekly_concat -committee_distance euclidean-squared auto
 #   bash run_all_clustering.sh -latent_dims 2 8 16 -no_plots
+#   bash run_all_clustering.sh -loc austin -signature_norm zcli -exclude_collapsed -linkage ward
+#   bash run_all_clustering.sh -loc austin -exclude_collapsed -method balanced_kmedoids
 #
 # Nao ha laco de modelo: o gerador e as assinaturas nao dependem do regressor (rnn/lstm/gru),
 # entao o clustering de uma localidade e o mesmo para todos os modelos.
@@ -18,6 +20,11 @@
 #
 # Uma localidade sem nenhum .pkl em etc/TimeVAE/<loc>/latents/ e pulada (SKIPPED), sem abortar o
 # lote. O log de cada execucao vai para etc/TimeVAE/<loc>/results/clusters/logs/.
+#
+# -method / -linkage ward / -signature_norm / -exclude_collapsed mudam o sufixo dos produtos
+# (ex.: _zcli_xc1_ward), entao nao sobrescrevem os da execucao padrao. Com -linkage ward e sem
+# -committee_distance, o laco de distancias fica em euclidean e euclidean-squared (as unicas
+# que o ward aceita).
 
 LOCS=(austin california newyork puertorico)
 SIGNATURES=(test_curve)
@@ -28,6 +35,11 @@ N_CLUSTERS=""
 MIN_CLUSTER_SIZE=""
 N_BOOTSTRAP=""
 LINKAGE=""
+METHOD=""
+SIGNATURE_NORM=""
+EXCLUDE_COLLAPSED=false
+MIN_ACTIVE_UNITS=""
+ACTIVE_VAR_THRESHOLD=""
 SEED=""
 FIG_FORMATS=""
 X_CHANNEL=""
@@ -37,6 +49,10 @@ NOTIFY=false
 
 VALID_LOCS=(austin california newyork puertorico)
 VALID_SIGNATURES=(test_curve test_full weekly_concat fixed)
+VALID_LINKAGES=(average complete single ward)
+VALID_METHODS=(agglomerative kmedoids balanced_kmedoids)
+VALID_NORMS=(none zcli zfeat)
+WARD_DISTANCES=(euclidean euclidean-squared)
 DISTANCES=(euclidean euclidean-squared manhattan cosine hassanat minkowski chebyshev canberra)
 LEGACY_DISTANCES=(euclidean euclidean-squared manhattan cosine-similarity hassanat minkowski chebyshev canberra)
 
@@ -65,17 +81,24 @@ while [[ $# -gt 0 ]]; do
         --min_cluster_size|-min_cluster_size) MIN_CLUSTER_SIZE="$2"; shift 2 ;;
         --n_bootstrap|-n_bootstrap)           N_BOOTSTRAP="$2"; shift 2 ;;
         --linkage|-linkage)                   LINKAGE="$2"; shift 2 ;;
+        --method|-method)                     METHOD="$2"; shift 2 ;;
+        --signature_norm|-signature_norm)     SIGNATURE_NORM="$2"; shift 2 ;;
+        --exclude_collapsed|-exclude_collapsed) EXCLUDE_COLLAPSED=true; shift ;;
+        --min_active_units|-min_active_units) MIN_ACTIVE_UNITS="$2"; shift 2 ;;
+        --active_var_threshold|-active_var_threshold) ACTIVE_VAR_THRESHOLD="$2"; shift 2 ;;
         --seed|-seed)                         SEED="$2"; shift 2 ;;
         --x_channel|-x_channel)               X_CHANNEL="$2"; shift 2 ;;
         --legacy_stability|-legacy_stability) LEGACY=true; shift ;;
         --no_plots|-no_plots)                 PLOTS=false; shift ;;
         --notify|-notify)                     NOTIFY=true; shift ;;
         -h|--help)
-            sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,29p' "$0" | sed 's/^# \{0,1\}//'
             echo
             echo "Usage: bash $0 [-loc <loc> ...] [-signatures test_curve|test_full|weekly_concat|fixed ...]"
             echo "            [-committee_distance <dist>|auto ...] [-latent_dims <n> ...] [-suffix _opt|_h<d>]"
-            echo "            [-n_clusters <k>] [-min_cluster_size <n>] [-n_bootstrap <n>] [-linkage average|complete|single]"
+            echo "            [-n_clusters <k>] [-min_cluster_size <n>] [-n_bootstrap <n>] [-linkage average|complete|single|ward]"
+            echo "            [-method agglomerative|kmedoids|balanced_kmedoids] [-signature_norm none|zcli|zfeat]"
+            echo "            [-exclude_collapsed] [-min_active_units <n>] [-active_var_threshold <v>]"
             echo "            [-seed <n>] [-legacy_stability] [-no_plots] [-fig_formats png pdf eps] [-x_channel consumption|mean] [-notify]"
             exit 0 ;;
         *)
@@ -83,8 +106,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# O ward so existe no aglomerativo (metodo padrao).
+WARD=false
+[[ "$LINKAGE" == "ward" && ( -z "$METHOD" || "$METHOD" == "agglomerative" ) ]] && WARD=true
+
 if [[ ${#COMMITTEE_DISTANCES[@]} -eq 0 ]]; then
-    if [[ "$LEGACY" == "true" ]]; then COMMITTEE_DISTANCES=("${LEGACY_DISTANCES[@]}")
+    if [[ "$WARD" == "true" ]]; then COMMITTEE_DISTANCES=("${WARD_DISTANCES[@]}")
+    elif [[ "$LEGACY" == "true" ]]; then COMMITTEE_DISTANCES=("${LEGACY_DISTANCES[@]}")
     else COMMITTEE_DISTANCES=("${DISTANCES[@]}"); fi
 fi
 
@@ -97,10 +125,17 @@ done
 for sig in "${SIGNATURES[@]}"; do
     in_list "$sig" "${VALID_SIGNATURES[@]}" || { echo "[!] - Invalid signature: $sig (valid: ${VALID_SIGNATURES[*]})"; exit 1; }
 done
-if [[ "$LEGACY" == "true" ]]; then ALLOWED=("${LEGACY_DISTANCES[@]}" auto); else ALLOWED=("${DISTANCES[@]}" auto); fi
+if [[ "$WARD" == "true" ]]; then ALLOWED=("${WARD_DISTANCES[@]}" auto)
+elif [[ "$LEGACY" == "true" ]]; then ALLOWED=("${LEGACY_DISTANCES[@]}" auto); else ALLOWED=("${DISTANCES[@]}" auto); fi
 for d in "${COMMITTEE_DISTANCES[@]}"; do
     in_list "$d" "${ALLOWED[@]}" || { echo "[!] - Invalid committee distance: $d (valid: ${ALLOWED[*]})"; exit 1; }
 done
+[[ -z "$LINKAGE" ]] || in_list "$LINKAGE" "${VALID_LINKAGES[@]}" || { echo "[!] - Invalid linkage: $LINKAGE (valid: ${VALID_LINKAGES[*]})"; exit 1; }
+[[ -z "$METHOD" ]] || in_list "$METHOD" "${VALID_METHODS[@]}" || { echo "[!] - Invalid method: $METHOD (valid: ${VALID_METHODS[*]})"; exit 1; }
+[[ -z "$SIGNATURE_NORM" ]] || in_list "$SIGNATURE_NORM" "${VALID_NORMS[@]}" || { echo "[!] - Invalid signature_norm: $SIGNATURE_NORM (valid: ${VALID_NORMS[*]})"; exit 1; }
+if [[ -n "$MIN_ACTIVE_UNITS$ACTIVE_VAR_THRESHOLD" && "$EXCLUDE_COLLAPSED" != "true" ]]; then
+    echo "[!] - -min_active_units/-active_var_threshold only apply with -exclude_collapsed"; exit 1
+fi
 
 # Notificacoes: mesmo esquema do run_all_timevae.sh (opt-in, URL em .env).
 if [[ -f .env ]]; then
@@ -136,11 +171,29 @@ COMMON=()
 [[ -n "$MIN_CLUSTER_SIZE" ]] && COMMON+=(--min_cluster_size "$MIN_CLUSTER_SIZE")
 [[ -n "$N_BOOTSTRAP" ]]      && COMMON+=(--n_bootstrap "$N_BOOTSTRAP")
 [[ -n "$LINKAGE" ]]          && COMMON+=(--linkage "$LINKAGE")
+[[ -n "$METHOD" ]]           && COMMON+=(--method "$METHOD")
+[[ -n "$SIGNATURE_NORM" ]]   && COMMON+=(--signature_norm "$SIGNATURE_NORM")
+[[ "$EXCLUDE_COLLAPSED" == "true" ]] && COMMON+=(--exclude_collapsed)
+[[ -n "$MIN_ACTIVE_UNITS" ]] && COMMON+=(--min_active_units "$MIN_ACTIVE_UNITS")
+[[ -n "$ACTIVE_VAR_THRESHOLD" ]] && COMMON+=(--active_var_threshold "$ACTIVE_VAR_THRESHOLD")
 [[ -n "$SEED" ]]             && COMMON+=(--seed "$SEED")
 [[ -n "$FIG_FORMATS" ]]      && COMMON+=(--fig_formats $FIG_FORMATS)
 [[ -n "$X_CHANNEL" ]]        && COMMON+=(--x_channel "$X_CHANNEL")
 [[ "$LEGACY" == "true" ]]    && COMMON+=(--legacy_stability)
 [[ "$PLOTS" == "false" ]]    && COMMON+=(--no_plots)
+
+# Parte do sufixo de cluster_latents.run_tag depois de _<assinatura>[_legacy] (nome do log).
+VARIANT=""
+[[ -n "$SIGNATURE_NORM" && "$SIGNATURE_NORM" != "none" ]] && VARIANT+="_${SIGNATURE_NORM}"
+if [[ "$EXCLUDE_COLLAPSED" == "true" ]]; then
+    VARIANT+="_xc${MIN_ACTIVE_UNITS:-1}"
+    [[ -n "$ACTIVE_VAR_THRESHOLD" ]] && VARIANT+="-t${ACTIVE_VAR_THRESHOLD}"
+fi
+case "${METHOD:-agglomerative}" in
+    kmedoids) VARIANT+="_kmedoids" ;;
+    balanced_kmedoids) VARIANT+="_bkmedoids" ;;
+    *) [[ -n "$LINKAGE" && "$LINKAGE" != "average" ]] && VARIANT+="_${LINKAGE}" ;;
+esac
 
 N_TOTAL=$(( ${#LOCS[@]} * ${#SIGNATURES[@]} * ${#COMMITTEE_DISTANCES[@]} ))
 echo "[*] - Clustering batch: locs [${LOCS[*]}] x signatures [${SIGNATURES[*]}] x committee distances [${COMMITTEE_DISTANCES[*]}] = ${N_TOTAL} run(s)"
@@ -166,7 +219,7 @@ for LOC in "${LOCS[@]}"; do
     for DIST in "${COMMITTEE_DISTANCES[@]}"; do
         I=$(( I + 1 ))
         LABEL="${LOC} ${SIG} ${DIST}"
-        LOG="${LOG_DIR}/cluster${SUFFIX}_${SIG}$([[ "$LEGACY" == "true" ]] && echo _legacy)_${DIST}.log"
+        LOG="${LOG_DIR}/cluster${SUFFIX}_${SIG}$([[ "$LEGACY" == "true" ]] && echo _legacy)${VARIANT}_${DIST}.log"
         echo "================================================"
         echo "[*] - (${I}/${N_TOTAL}) ${LABEL} -> ${LOG}"
         T_RUN=$(date +%s)

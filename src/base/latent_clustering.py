@@ -297,8 +297,69 @@ def build_signatures(payloads, kind):
     return {c: sigs[c].astype(np.float64) for c in sorted(sigs)}, failed
 
 
+SIGNATURE_NORMS = ("none", "zcli", "zfeat")
+
+# Mesma definição das métricas de `eval_timevae.run_latent` (coluna `active_units`).
+ACTIVE_VAR_THRESHOLD = 0.01
+
+
+def active_units(z_mean, threshold=ACTIVE_VAR_THRESHOLD):
+    """Dimensões latentes ativas: var(z_mean) sobre as janelas de TREINO acima de `threshold`."""
+    return int((np.asarray(z_mean).var(axis=0) > threshold).sum())
+
+
+def collapsed_clients(payloads, cids, min_active_units=1, threshold=ACTIVE_VAR_THRESHOLD):
+    """{cid: motivo} dos clientes com menos de `min_active_units` dimensões ativas.
+
+    Um gerador em colapso posterior tem z_mean ≈ constante: a assinatura dele fica perto de zero
+    e o cliente cai no grupo dos demais colapsados por artefato, não por semelhança de consumo.
+    Conta pelas janelas de treino gravadas no .pkl (`z_mean`), a mesma conta das métricas
+    `results/latent/*_LATENT_metrics`."""
+    out = {}
+    for cid in cids:
+        z = payloads[cid].get("z_mean")
+        if z is None:
+            raise ValueError(f"{cid}: .pkl sem 'z_mean' — não dá para contar as dimensões ativas")
+        n = active_units(z, threshold)
+        if n < min_active_units:
+            out[cid] = (f"colapso posterior: {n}/{np.asarray(z).shape[1]} dimensões ativas "
+                        f"(var(z_mean) > {threshold}) < --min_active_units {min_active_units}")
+    return out
+
+
+def normalize_signatures(signatures, how):
+    """Padroniza as assinaturas antes do clustering; devolve ({cid: vetor}, {cid: motivo}).
+
+    - `none`: sem mudança.
+    - `zcli`: cada assinatura pelo PRÓPRIO vetor (subtrai a média, divide pelo desvio). Sobra só
+      a forma: o nível e a escala, que dependem dos eixos arbitrários de cada VAE, saem. Um vetor
+      constante fica indefinido e o cliente é descartado. Num cliente colapsado, o z_mean quase
+      constante vira ruído em escala cheia; por isso use com --exclude_collapsed.
+    - `zfeat`: cada coordenada sobre os clientes (média e desvio da população presente); uma
+      coordenada constante fica em 0."""
+    if how not in SIGNATURE_NORMS:
+        raise ValueError(f"Normalização '{how}' desconhecida. Opções: {SIGNATURE_NORMS}")
+    if how == "none" or not signatures:
+        return dict(signatures), {}
+    failed = {}
+    if how == "zcli":
+        out = {}
+        for cid, v in signatures.items():
+            sd = v.std()
+            if not sd > 0:
+                failed[cid] = "assinatura constante: normalização zcli indefinida"
+                continue
+            out[cid] = (v - v.mean()) / sd
+        return out, failed
+    cids = sorted(signatures)
+    X = np.array([signatures[c] for c in cids])
+    sd = X.std(axis=0)
+    Z = (X - X.mean(axis=0)) / np.where(sd > 0, sd, 1.0)
+    return {c: Z[i] for i, c in enumerate(cids)}, failed
+
+
 def evaluate_latent_dim(signatures, distances, n_clusters, min_cluster_size=3, n_bootstrap=100,
-                        linkage="average", legacy=False, seed=0):
+                        linkage="average", legacy=False, seed=0, method="agglomerative"):
     """Uma linha por distância, no formato de `latent_dimensions_evaluation_<dist>.csv` da
     referência (estabilidade μ/σ, grupos, representantes, silhueta, CH, DB), mais o custo
     normalizado (critério do branch) e a ordem dos clientes (`cids`), sem a qual os rótulos de
@@ -312,11 +373,13 @@ def evaluate_latent_dim(signatures, distances, n_clusters, min_cluster_size=3, n
         row = {"distance_fn": name, "n_clients": len(cids), "cids": list(cids), "error": None}
         try:
             model = BaseClustering(n_clusters=n_clusters, distance_fn=fn, linkage=linkage,
-                                   min_cluster_size=min_cluster_size)
+                                   min_cluster_size=min_cluster_size, method=method,
+                                   random_state=seed)
             stab = model.centroid_stability(X, n_bootstrap=n_bootstrap, random_state=seed,
                                             legacy=legacy)
             final = BaseClustering(n_clusters=n_clusters, distance_fn=fn, linkage=linkage,
-                                   min_cluster_size=min_cluster_size)
+                                   min_cluster_size=min_cluster_size, method=method,
+                                   random_state=seed)
             labels = final.fit_predict(X)
             reps = final.get_representatives()
             row.update({"mean_stability": stab["mean_stability"],
@@ -351,13 +414,25 @@ def pick_committee_row(rows, distance, legacy=False):
     return next((r for r in ok if r["distance_fn"] == distance), None)
 
 
-def committee_payload(row, meta):
+EXCLUDED_CLUSTER = -1
+
+
+def committee_payload(row, meta, excluded=None):
     """Conteúdo de `representative_in_{k}_clusters`: o dict {cid: {cluster,
     cluster_representative}} que o `TimeVAEClientManager` da referência lia, sob `clients`, mais
-    `meta` (assinatura, ld, distância, config do gerador) para o FL saber de onde veio."""
+    `meta` (assinatura, ld, distância, config do gerador) para o FL saber de onde veio.
+
+    `excluded` ({cid: motivo}, ex.: --exclude_collapsed) entra em `clients` com
+    `cluster = EXCLUDED_CLUSTER` (-1) e nunca como representante: o FL exige que todo cliente
+    registrado esteja no arquivo (`CommitteeSelection._check_registered`), e o cliente excluído
+    do clustering continua avaliando e fazendo o teste final na simulação."""
     reps = set(row["representatives"])
     clients = {cid: {"cluster": int(lab), "cluster_representative": cid in reps}
                for cid, lab in zip(row["cids"], row["clusters"])}
+    for cid in sorted(excluded or {}):
+        clients[cid] = {"cluster": EXCLUDED_CLUSTER, "cluster_representative": False}
+    if excluded:
+        meta = {**meta, "excluded": dict(sorted(excluded.items()))}
     return {"meta": {**meta, "distance_fn": row["distance_fn"],
                      "representatives": list(row["representatives"]),
                      "silhouette_score": row["silhouette_score"],
