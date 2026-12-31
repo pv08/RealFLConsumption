@@ -90,6 +90,8 @@ class FLServerState:
                                          "representatives": list(selection_strategy.representatives),
                                          "labels": dict(selection_strategy.labels),
                                          "meta": selection_strategy.meta}
+        # Melhor rodada pela perda de validacao ponderada da avaliacao global. So rodadas de
+        # treino concorrem: o modelo inicial (aleatorio) e salvo, mas nunca vira o "melhor".
         self.best_loss, self.best_round = np.inf, -1
         log(INFO, f"Aggregation Algorithm: {repr(self.aggr_strategy)}")
         log(INFO, f"Client Selection Mechanism: {repr(self.selection_strategy)}")
@@ -269,12 +271,7 @@ class FLServerState:
         _weighted_metrics = self.weighted_metrics_avg(_instances, _metrics)
         self.history["evaluation"].append({"round": self.current_round, "round_eval": self.evaluations_received, "weighted_loss": _weighted_losses,
                                             "weighted_metrics": _weighted_metrics})
-        _round_losses = [r['weighted_loss'] for r in self.history["evaluation"]]
-        if _round_losses[-1] <= self.best_loss:
-            self.best_loss = _round_losses[-1]
-            self.best_round = self.current_round
-            mkdir_if_not_exists(f'{self.run_dir}/server/ckpt/{self.model_name}')
-            T.save(self.global_model.state_dict(), f"{self.run_dir}/server/ckpt/{self.model_name}/global_model_loss-{self.best_loss}_round-{self.best_round}.pth")
+        self._save_global_checkpoint(_weighted_losses, _weighted_metrics)
 
         log_dict = {
             "server/global_loss": _weighted_losses,
@@ -285,6 +282,60 @@ class FLServerState:
             log_dict[f"server/global_{metric_name}"] = metric_val
 
         self._wlog(log_dict)
+
+    def _save_global_checkpoint(self, weighted_loss, weighted_metrics):
+        """Salva o modelo global que acabou de ser avaliado, em TODA avaliacao.
+
+        INITIAL_EVAL -> `global_model_init.pth`; GLOBAL_EVAL da rodada r (0-based, a mesma
+        numeracao do history) -> `global_model_round-<r>.pth`. Cada avaliacao acrescenta uma
+        linha a `index.jsonl` (escrita incremental: sobrevive a uma simulacao interrompida) com a
+        perda/metricas ponderadas de validacao e se a rodada passou a ser a melhor; o teste
+        offline (`eval_global_rounds.py`) le dali qual e a melhor. Antes de 2026-12-29 so se
+        salvava quando a perda melhorava, e com `self.global_model`, que nunca recebia os pesos
+        agregados: todo checkpoint continha o modelo inicial."""
+        ckpt_dir = f'{self.run_dir}/server/ckpt/{self.model_name}'
+        mkdir_if_not_exists(ckpt_dir)
+        initial = self.phase == "INITIAL_EVAL"
+        fname = "global_model_init.pth" if initial else f"global_model_round-{self.current_round}.pth"
+        # Atomico (temporario + rename): uma simulacao interrompida no meio do save deixava um
+        # .pth de 0 bytes com o nome da rodada (visto em 2026-12-29).
+        tmp_path = f"{ckpt_dir}/.{fname}.tmp"
+        with open(tmp_path, "wb") as f:
+            T.save(self.global_model.state_dict(), f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, f"{ckpt_dir}/{fname}")
+
+        new_best = (not initial) and weighted_loss < self.best_loss
+        if new_best:
+            self.best_loss, self.best_round = weighted_loss, self.current_round
+            self.history["best"] = {"round": self.best_round, "weighted_loss": self.best_loss, "ckpt": fname}
+
+        entry = {"round": None if initial else self.current_round, "phase": self.phase, "ckpt": fname,
+                 "weighted_loss": float(weighted_loss),
+                 "weighted_metrics": {k: float(v) for k, v in weighted_metrics.items()},
+                 "new_best": new_best}
+        self.history["evaluation"][-1].update({"phase": self.phase, "ckpt": fname})
+        try:
+            # Depois do checkpoint: uma linha no indice implica o arquivo completo no disco.
+            with open(f"{ckpt_dir}/index.jsonl", "a") as f:
+                f.write(json.dumps(entry) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception as e:
+            log(ERROR, f"Failed to append checkpoint index: {e}")
+        log(INFO, f"Global model saved on {ckpt_dir}/{fname} (weighted val loss {weighted_loss:.6g}"
+                  f"{', new best' if new_best else ''})")
+
+    def _load_global_weights(self):
+        """Carrega `self.global_weights` (lista de arrays, na ordem do state_dict) no
+        `self.global_model`, para que o checkpoint salvo seja o modelo agregado."""
+        keys = list(self.global_model.state_dict().keys())
+        if len(keys) != len(self.global_weights):
+            raise ValueError(f"Aggregated weights have {len(self.global_weights)} arrays, "
+                             f"global model state_dict has {len(keys)}")
+        state_dict = OrderedDict((k, T.as_tensor(np.asarray(w))) for k, w in zip(keys, self.global_weights))
+        self.global_model.load_state_dict(state_dict, strict=True)
 
     def receive_test(self, client_id, results):
         if client_id not in self.tests_received:
@@ -419,6 +470,7 @@ class FLServerState:
             log(INFO, "All selected clients trained.")
             weight_list = [(v["params"], v["train_instances"]) for k, v in self.updates_received.items()]
             self.global_weights = self._aggregate_models(weight_list)
+            self._load_global_weights()
             self.updates_received = {}
             self.phase = "GLOBAL_EVAL"
             self._notify_pending_clients()
@@ -534,5 +586,7 @@ class FLServerState:
                 msg.trigger_delayed_response({"action": task, "data": data})
 
     def _aggregate_models(self, weights_list: List[Tuple[List[np.ndarray], int]]):
-        new_weights = self.aggr_strategy.aggregate(weights_list, self.global_model)
+        # Os agregadores com estado (fedadam, fedyogi, fedadagrad, fedavgm, fednova) esperam o
+        # modelo anterior como lista de arrays; antes recebiam o nn.Module.
+        new_weights = self.aggr_strategy.aggregate(weights_list, self.global_weights)
         return new_weights
